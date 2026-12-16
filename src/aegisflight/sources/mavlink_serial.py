@@ -420,6 +420,7 @@ class SerialMavlinkTransport:
         max_queue_bytes: int = 8 * 1024 * 1024,
         reconnect: bool = True,
         reconnect_interval_s: float = 1.0,
+        stale_reopen_s: float | None = None,
         extra_crc: dict[int, int] | None = None,
         accept_unverified_ids: bool = False,
         allow_url: bool = False,
@@ -434,6 +435,8 @@ class SerialMavlinkTransport:
         _positive_finite("read_timeout_s", read_timeout_s)  # a blocking read could not be stopped
         _positive_finite("partial_timeout_s", partial_timeout_s)
         _positive_finite("reconnect_interval_s", reconnect_interval_s)
+        if stale_reopen_s is not None:
+            _positive_finite("stale_reopen_s", stale_reopen_s)
         if max_read_bytes < 1 or max_queue_bytes < 1 or queue_size < 1:
             raise ValueError("max_read_bytes, queue_size and max_queue_bytes must be >= 1")
         if max_read_bytes > MAX_READ_BYTES_LIMIT:
@@ -451,6 +454,8 @@ class SerialMavlinkTransport:
         self._max_read = max_read_bytes
         self._reconnect = reconnect
         self._reconnect_interval_s = reconnect_interval_s
+        self._stale_reopen_s = stale_reopen_s
+        self._stale_reopen_ns = int(stale_reopen_s * 1e9) if stale_reopen_s is not None else None
         self._clock_ns = clock_ns
         self._raw_tap = raw_tap
         self._raw_tap_max_errors = raw_tap_max_consecutive_errors
@@ -466,7 +471,9 @@ class SerialMavlinkTransport:
         self._thread: threading.Thread | None = None
         self._closed = False
         self._ser: SerialLike | None = None
+        self._opened_ns: int = 0
         self._last_rx_ns: int | None = None
+        self._write_fault = False
         self._last_poll_end_ns: int | None = None
         # health counters (all measured HERE; none measure loss below the driver)
         self.connected = False
@@ -624,6 +631,7 @@ class SerialMavlinkTransport:
             except Exception as exc:  # noqa: BLE001 - serial/OS errors; the rx loop owns reconnect
                 self.write_errors += 1
                 self.last_error = repr(exc)
+                self._write_fault = True
                 return False
             self.bytes_sent += len(data)
             return True
@@ -655,7 +663,9 @@ class SerialMavlinkTransport:
                 return False
             self._ser = ser
             self.connected = True
+            self._opened_ns = self._clock_ns()
             self._last_rx_ns = None
+            self._write_fault = False
         if not initial:
             self.reconnects += 1
         return True
@@ -742,6 +752,10 @@ class SerialMavlinkTransport:
                 return False
             self._try_open()
             return True
+        if self._write_fault:
+            self._write_fault = False
+            self._on_disconnect(OSError("serial write failed; reopening"))
+            return True
         try:
             data = ser.read(max(1, min(ser.in_waiting, self._max_read)))
         except Exception as exc:  # noqa: BLE001 - port vanished / peer closed / driver error
@@ -757,8 +771,16 @@ class SerialMavlinkTransport:
             if self._raw_tap is not None and not self.raw_tap_disabled:
                 self._call_raw_tap(stamp, data)
             self._emit(self._framer.feed(data), stamp)
-        elif (self._framer.pending_bytes and self._last_rx_ns is not None
-              and stamp - self._last_rx_ns >= self._partial_timeout_ns):
-            self._last_rx_ns = stamp  # re-arm: at most one drop per timeout interval
-            self._emit(self._framer.flush_stale(), stamp)
+        else:
+            if (self._framer.pending_bytes and self._last_rx_ns is not None
+                    and stamp - self._last_rx_ns >= self._partial_timeout_ns):
+                self._last_rx_ns = stamp  # re-arm: at most one drop per timeout interval
+                self._emit(self._framer.flush_stale(), stamp)
+            if self._reconnect and self._stale_reopen_ns is not None:
+                last_activity = self._last_rx_ns if self._last_rx_ns is not None else self._opened_ns
+                if stamp - last_activity >= self._stale_reopen_ns:
+                    self._on_disconnect(
+                        TimeoutError(f"serial rx stalled for {self._stale_reopen_s}s; reopening")
+                    )
+                    return True
         return True

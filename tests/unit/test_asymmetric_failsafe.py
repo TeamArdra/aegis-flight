@@ -66,3 +66,35 @@ def test_asymmetric_failsafe_drops_control_up_keeps_down_open(monkeypatch) -> No
         assert bridge.dropped_down == 0
     finally:
         bridge.close()
+
+
+def test_asymmetric_failsafe_internal_policy_helper_error_fails_closed(monkeypatch) -> None:
+    """C1 regression: an exception inside an internal InlinePolicy helper must still trigger fail-closed."""
+    from pymavlink.dialects.v20 import common as mav2
+
+    fc = _QueueTransport("fc", port="socket://127.0.0.1:5760")
+    gcs = _QueueTransport("gcs", port="socket://127.0.0.1:14550")
+    bridge = InlineIpsBridge(
+        fc,
+        gcs,
+        mode=DefenseMode.ACTIVE_IPS,
+        unsigned_acknowledged=True,
+        fail_closed_uplink_commands=True,
+    )
+    try:
+        def _boom(*_a, **_kw):
+            raise RuntimeError("internal helper failure inside InlinePolicy.up")
+
+        monkeypatch.setattr(bridge.policy, "_command_rule", _boom)
+
+        enc = mav2.MAVLink(None, srcSystem=255, srcComponent=190)
+        arm_frame = bytes(enc.command_long_encode(1, 1, 400, 0, 1.0, 0, 0, 0, 0, 0, 0).pack(enc))
+        gcs.rx = [(1000, arm_frame)]
+        bridge.pump_once()
+
+        assert arm_frame not in fc.tx
+        assert bridge.uplink_fail_closed_drops == 1
+        assert bridge.dropped_up == 1
+        assert bridge.policy.hook_errors == 1
+    finally:
+        bridge.close()

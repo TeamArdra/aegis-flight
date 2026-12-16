@@ -29,8 +29,8 @@ def batt_status(t: float, cells: list[int], bid: int = 0) -> MessageEnvelope:
     return env(t, "BATTERY_STATUS", id=bid, voltages=cells + [65535] * (10 - len(cells)))
 
 
-def attitude(t: float, roll: float = 0.01, yaw: float = 0.5) -> MessageEnvelope:
-    return env(t, "ATTITUDE", roll=roll, pitch=-0.02, yaw=yaw, rollspeed=0.0, pitchspeed=0.0, yawspeed=0.0)
+def attitude(t: float, roll: float = 0.01, yaw: float = 0.5, yawspeed: float = 0.0) -> MessageEnvelope:
+    return env(t, "ATTITUDE", roll=roll, pitch=-0.02, yaw=yaw, rollspeed=0.0, pitchspeed=0.0, yawspeed=yawspeed)
 
 
 def vfr(t: float, heading: int) -> MessageEnvelope:
@@ -138,3 +138,64 @@ def test_checks_are_off_in_the_default_config():
     fr, res = run(det, [attitude(0.1 * i) for i in range(12)] + [sys_status(1.0, 12000), batt_status(1.0, [3750] * 4)], 1.3)
     assert fr.att_repeat >= 8 and fr.batt_msg_diff_v is not None  # the features exist ...
     assert not flagged(res, "ATTITUDE repeated") and not flagged(res, "BATTERY_STATUS")  # ... but no rule reads them
+
+
+def _run_ticks(det: PhysicsDetector, msgs: list[MessageEnvelope], ticks: list[float]):
+    ex = FeatureExtractor()
+    idx = 0
+    out = []
+    for tk in ticks:
+        while idx < len(msgs) and msgs[idx].recv_time <= tk:
+            ex.update(msgs[idx])
+            idx += 1
+        fr = ex.extract(tk)
+        out.append((fr, det.process(fr)))
+    return out
+
+
+def test_radio_rate_turn_does_not_false_alarm(live):
+    """1 Hz VFR_HUD with 4 Hz ATTITUDE during a 40 deg/s turn must stay below tolerance across 0.2 s ticks."""
+    msgs = []
+    for k in range(25):  # 0.0 .. 6.0 s at 4 Hz
+        t = round(0.25 * k, 3)
+        yaw_deg = 40.0 * max(0.0, t - 1.0)
+        ws = math.radians(40.0 if t >= 1.0 else 0.0)
+        msgs.append(attitude(t, yaw=math.radians(yaw_deg), yawspeed=ws))
+        if k % 4 == 0:
+            msgs.append(vfr(t, int(round(yaw_deg)) % 360))
+    ticks = [round(0.2 * i, 2) for i in range(1, 30)]
+    results = _run_ticks(live, msgs, ticks)
+    assert all(not flagged(res, "VFR_HUD heading") for _, res in results)
+
+
+def test_fake_vfr_with_matching_fake_attitude_is_still_caught(live):
+    """Injecting a fake ATTITUDE (+1 ms, even with bogus yawspeed) alongside a fake VFR_HUD cannot hide the mismatch."""
+    msgs = [
+        attitude(0.80, yaw=math.radians(30), yawspeed=0.0),
+        vfr(1.00, 120),
+        attitude(1.001, yaw=math.radians(120), yawspeed=math.radians(999.0)),
+        attitude(1.05, yaw=math.radians(30), yawspeed=0.0),
+    ]
+    results = _run_ticks(live, msgs, [1.02, 1.22])
+    assert any(fr.heading_yaw_diff_deg is not None and fr.heading_yaw_diff_deg >= 89.0 for fr, _ in results)
+    assert any(flagged(res, "VFR_HUD heading") for _, res in results)
+
+
+def test_backward_heading_fake_in_turn_not_masked(live):
+    """Signed yawspeed projection must not weaken detection of a backward heading spoof during a turn."""
+    ws = math.radians(40.0)
+    msgs = [
+        attitude(1.00, yaw=math.radians(40.0), yawspeed=ws),
+        attitude(1.10, yaw=math.radians(44.0), yawspeed=ws),
+        vfr(1.10, 29),  # -15 deg backward spoof vs true 44 deg
+    ]
+    fr, res = run(live, msgs, 1.2)
+    assert fr.heading_yaw_diff_deg == pytest.approx(15.0, abs=0.5)
+    assert flagged(res, "VFR_HUD heading")
+
+
+def test_dropout_gap_outside_window_returns_none(live):
+    """A VFR_HUD isolated from any ATTITUDE beyond +/-0.20 s is not guessed across a turn gap."""
+    fr, res = run(live, [attitude(0.50, yaw=math.radians(10)), vfr(1.00, 50)], 1.1)
+    assert fr.heading_yaw_diff_deg is None
+    assert not flagged(res, "VFR_HUD heading")

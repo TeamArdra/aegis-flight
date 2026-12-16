@@ -58,10 +58,16 @@ class FusionEngine:
         self.cooldown_s = float(cfg.get("cooldown_s", 4.0))
         self.clear_ticks = int(cfg.get("clear_ticks", 4))
         self.ml_require_corroboration = bool(cfg.get("ml_require_corroboration", False))
+        # Optional sustained-ML persistence gate: when > 0, continuous high-confidence ML ticks
+        # (>= ml_persist_score for >= ml_persist_ticks consecutive decisions) can clear the
+        # corroboration cap so prolonged stealth attacks escalate while brief wind spikes stay silent.
+        self.ml_persist_ticks = int(cfg.get("ml_persist_ticks", 0))
+        self.ml_persist_score = float(cfg.get("ml_persist_score", 0.85))
 
         # alert state
         self._last_alert_t: dict[AttackType, float] = {}
         self._normal_streak = 0
+        self._ml_high_streak = 0
         self._active = False
 
     def _severity(self, score: float) -> Severity:
@@ -88,11 +94,20 @@ class FusionEngine:
             wi = self.w.get(r.detector, 0.0)
             prod *= 1.0 - min(1.0, r.score * wi)
         threat_score = 1.0 - prod
+        ml_res = by_name.get(DetectorName.ANOMALY)
+        if ml_res is not None and ml_res.score >= self.ml_persist_score:
+            self._ml_high_streak += 1
+        else:
+            self._ml_high_streak = 0
+
         if self.ml_require_corroboration and threat_score >= self.threat_threshold:
             non_ml_active = any(
                 r.detector is not DetectorName.ANOMALY and r.score > 0.0 for r in results
             )
-            if not non_ml_active:
+            ml_persisted = (
+                self.ml_persist_ticks > 0 and self._ml_high_streak >= self.ml_persist_ticks
+            )
+            if not non_ml_active and not ml_persisted:
                 threat_score = min(threat_score, max(0.0, self.threat_threshold - 1e-4))
 
         # ---- attack attribution: weighted vote across detectors ----

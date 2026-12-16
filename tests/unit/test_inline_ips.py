@@ -405,3 +405,264 @@ def test_bridge_over_real_serial_transports_filters_hostile_uplink_and_passes_th
             c.close()
         fc_srv.close()
         gcs_srv.close()
+
+
+def test_bridge_sysid_matches_vehicle_on_alarm_crossend_and_mgmt():
+    fc, gcs = FakeLink(), FakeLink()
+    b = InlineIpsBridge(
+        fc,
+        gcs,
+        mode="advisory",
+        vehicle_sysids=(3,),
+        mgmt_enable=True,
+        mgmt_status_interval_s=0.0,
+        crossend_interval_s=1.0,
+        alert_min_interval_s=0.0,
+    )
+    assert b._bridge_sysid == 3
+    # Alarm encoder STATUSTEXT matches vehicle sysid 3
+    alarm_frames = split_frames(b._alarm_enc.encode_statustext("AEGIS: test alarm"))[0]
+    assert len(alarm_frames) == 1 and alarm_frames[0].sysid == 3
+
+    # Cross-end MEMORY_VECT and management STATUSTEXT/MEMORY_VECT match vehicle sysid 3
+    b._last_gpi = gpi(sysid=3)
+    b._crossend_next_ns = 0
+    assert b.emit_crossend() is True
+    assert b.mgmt._send_status() is True
+    b.mgmt.alert("GPS_SPOOFING", "HIGH", 99)
+
+    frames = [fr for chunk in gcs.sent for fr in split_frames(chunk)[0]]
+    assert len(frames) >= 3
+    assert all(fr.sysid == 3 for fr in frames)
+
+
+def test_status_display_state_and_mitigation_active_across_postures():
+    from aegisflight.mitigation.types import MitigationState
+
+    expected = {
+        "passive": ("NOMINAL", "INTRUSION_DETECTED", "SUSTAINED_INTRUSION", "PILOT_TAKEOVER_REQUIRED", False),
+        "advisory": ("NOMINAL", "ADVISORY_ALERTING", "HOLD_RECOMMENDED", "PILOT_TAKEOVER_REQUIRED", False),
+        "active-ips": ("NOMINAL", "AUTO_MITIGATING", "SAFE_HOLD", "GCS_TAKEOVER", True),
+    }
+    for mode, (nom, auto, hold, takeover, active_expected) in expected.items():
+        b, _, _ = make_bridge(mode)
+        b.controller.state = MitigationState.NOMINAL
+        st = b.status()
+        assert st["display_state"] == nom
+        assert st["mitigation_active"] is False
+
+        for mstate, label in (
+            (MitigationState.AUTO_MITIGATING, auto),
+            (MitigationState.SAFE_HOLD, hold),
+            (MitigationState.GCS_TAKEOVER, takeover),
+        ):
+            b.controller.state = mstate
+            st = b.status()
+            assert st["state"] == mstate.value
+            assert st["display_state"] == label
+            assert st["mitigation_active"] is active_expected
+
+
+def test_px4_extra_crc_verifies_end_to_end_in_bridge_and_cli_default():
+    import time
+
+    from aegisflight.cli.main import build_parser
+    from aegisflight.sources.mavlink_live import PX4_SITL_EXTRA_CRC
+    from aegisflight.sources.mavlink_serial import MavlinkStreamFramer, _crc_x25
+
+    parser = build_parser()
+    args = parser.parse_args(["ips-bridge", "--fc-port", "socket://127.0.0.1:1", "--gcs-port", "socket://127.0.0.1:2"])
+    assert args.extra_crc == "px4"
+
+    # Build a synthetic MAVLink 2 frame for PX4 ESC_STATUS (msgid 291, outside common dialect).
+    msgid = 291
+    extra = PX4_SITL_EXTRA_CRC[msgid]
+    payload = b"\x00" * 16
+    hdr = bytes([0xFD, len(payload), 0, 0, 1, 1, 1, msgid & 0xFF, (msgid >> 8) & 0xFF, (msgid >> 16) & 0xFF])
+    crc = _crc_x25(bytes((extra,)), _crc_x25(hdr[1:] + payload))
+    raw_px4 = hdr + payload + bytes((crc & 0xFF, (crc >> 8) & 0xFF))
+
+    framer = MavlinkStreamFramer(extra_crc=PX4_SITL_EXTRA_CRC)
+    assert framer.feed(raw_px4) == [raw_px4]
+    assert framer.crc_rejects == 0
+    assert framer.unverifiable_rejects == 0
+
+    b = InlineIpsBridge(FakeLink(), FakeLink(), mode="passive", extra_crc=PX4_SITL_EXTRA_CRC)
+    b.start()
+    try:
+        b.fc.feed(heartbeat(), raw_px4)
+        deadline = time.monotonic() + 3.0
+        while (b.forwarded_down < 2 or b._source is None or b._source.stats["frames_received"] < 2) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert b.forwarded_down == 2
+        assert b._source is not None
+        st = b._source.stats
+        assert st["frames_received"] == 2
+        assert st["bad_frames"] == 0
+        assert st["unverified_frames"] == 0
+    finally:
+        b.close()
+
+
+def test_hardware_active_ips_refuses_fc_write_even_through_egress_guard():
+    import time
+    from functools import partial
+
+    class HardwarePortFake(FakeLink):
+        port = "COM7"
+
+    with pytest.raises(ValueError, match="receive-only"):
+        InlineIpsBridge(HardwarePortFake(), FakeLink(), mode="active-ips", allow_active_on_hardware=False)
+
+    fc, gcs = HardwarePortFake(), FakeLink()
+    # Even if controller mode were mutated after passive start without allow_active_on_hardware,
+    # _ips_may_write_fc() + the EgressWriter guard refuse writes to the physical FC port.
+    b = InlineIpsBridge(fc, gcs, mode="passive", allow_active_on_hardware=False)
+    b.controller.mode = DefenseMode.ACTIVE_IPS
+    epoch = b._counter_frame_epoch
+    assert b._counter_frame_allowed(epoch, to_fc=True) is False
+    assert b._counter_frame_allowed(epoch, to_fc=False) is True
+
+    b.start()
+    try:
+        done_outcomes: list[str] = []
+        raw_cmd = command_long(1, MAV_CMD_DO_SET_MODE, 1, 4)
+        b._send_own(
+            "up",
+            raw_cmd,
+            done_outcomes.append,
+            guard=partial(b._counter_frame_allowed, epoch, to_fc=True),
+            purgeable=True,
+        )
+        deadline = time.monotonic() + 2.0
+        while not done_outcomes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert done_outcomes == ["purged"]
+        assert fc.sent == []
+    finally:
+        b.close()
+
+
+def test_sidetap_status_exposes_display_state_and_inline_guard_reports_purged():
+    from functools import partial
+
+    from aegisflight.hal.side_tap import SideTapRunner
+    from aegisflight.mitigation.types import MitigationState
+
+    st_runner = SideTapRunner(FakeLink())
+    st_runner.controller.state = MitigationState.AUTO_MITIGATING
+    st = st_runner.status()
+    assert st["state"] == "AUTO_MITIGATING"
+    assert st["display_state"] == "INTRUSION_DETECTED"
+    assert st["mitigation_active"] is False
+
+    class HardwarePortFake(FakeLink):
+        port = "COM7"
+
+    b = InlineIpsBridge(HardwarePortFake(), FakeLink(), mode="passive", allow_active_on_hardware=False)
+    b.controller.mode = DefenseMode.ACTIVE_IPS
+    outcomes: list[str] = []
+    ok = b._send_own(
+        "up",
+        command_long(1, MAV_CMD_DO_SET_MODE, 1, 4),
+        outcomes.append,
+        guard=partial(b._counter_frame_allowed, b._counter_frame_epoch, to_fc=True),
+        purgeable=True,
+    )
+    assert ok is False
+    assert outcomes == ["purged"]
+    assert b.send_failures == 0
+
+
+def test_onboard_hardware_active_ips_requires_opt_in_and_signing_key(tmp_path):
+    from aegisflight.onboard import OnboardConfig, _validate_onboard
+
+    key_file = tmp_path / "signing.key"
+    key_file.write_text("00" * 32 + "\n", encoding="utf-8")
+
+    # Default closed on serial port even with a signing key
+    cfg_default = OnboardConfig(
+        topology="inline",
+        fc_port="/dev/ttyACM0",
+        gcs_port="/dev/ttyUSB0",
+        defense_mode="active-ips",
+        signing_key_file=str(key_file),
+    )
+    with pytest.raises(ValueError, match="receive-only"):
+        _validate_onboard(cfg_default)
+
+    # Opt-in without signing key is refused
+    cfg_nokey = OnboardConfig(
+        topology="inline",
+        fc_port="/dev/ttyACM0",
+        gcs_port="/dev/ttyUSB0",
+        defense_mode="active-ips",
+        allow_hardware_active_ips=True,
+        allow_unsigned=True,
+    )
+    with pytest.raises(ValueError, match="signing_key_file"):
+        _validate_onboard(cfg_nokey)
+
+    # Explicit opt-in WITH signing key passes validation
+    cfg_ok = OnboardConfig(
+        topology="inline",
+        fc_port="/dev/ttyACM0",
+        gcs_port="/dev/ttyUSB0",
+        defense_mode="active-ips",
+        allow_hardware_active_ips=True,
+        signing_key_file=str(key_file),
+    )
+    key, _, _, _ = _validate_onboard(cfg_ok)
+    assert key == bytes(32)
+
+
+def test_onboard_hardware_active_ips_refuses_signing_permissive_and_passive_bypass(tmp_path):
+    """C3 regression: signing_permissive alone and passive-start bypass must both be refused."""
+    from aegisflight.onboard import OnboardConfig, _validate_onboard
+
+    key_file = tmp_path / "signing.key"
+    key_file.write_text("11" * 32 + "\n", encoding="utf-8")
+
+    # signing_permissive alone (without allow_unsigned) must be refused on hardware active-ips
+    cfg_perm = OnboardConfig(
+        topology="inline",
+        fc_port="/dev/ttyACM0",
+        gcs_port="/dev/ttyUSB0",
+        defense_mode="active-ips",
+        allow_hardware_active_ips=True,
+        signing_key_file=str(key_file),
+        signing_permissive=True,
+    )
+    with pytest.raises(ValueError, match="signing_permissive"):
+        _validate_onboard(cfg_perm)
+
+    # Even when starting in passive, allow_hardware_active_ips + signing_permissive must be refused
+    cfg_passive_perm = OnboardConfig(
+        topology="inline",
+        fc_port="/dev/ttyACM0",
+        gcs_port="/dev/ttyUSB0",
+        defense_mode="passive",
+        allow_hardware_active_ips=True,
+        signing_key_file=str(key_file),
+        signing_permissive=True,
+    )
+    with pytest.raises(ValueError, match="signing_permissive"):
+        _validate_onboard(cfg_passive_perm)
+
+    # Runtime set_mode(ACTIVE_IPS) on a serial FC must refuse when policy allows unsigned trusted frames
+    fc, gcs = FakeLink(), FakeLink()
+    fc.port = "/dev/ttyACM0"
+    gcs.port = "/dev/ttyUSB0"
+    b = InlineIpsBridge(
+        fc,
+        gcs,
+        mode=DefenseMode.PASSIVE,
+        secret_key=bytes(32),
+        allow_unsigned_from_trusted=True,
+        allow_active_on_hardware=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="allow_unsigned_from_trusted"):
+            b.set_mode(DefenseMode.ACTIVE_IPS)
+    finally:
+        b.close()

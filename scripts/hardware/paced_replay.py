@@ -373,6 +373,26 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def board_model(path: str | Path = "/proc/device-tree/model") -> str:
+    """The board's own name from the Linux device tree (Raspberry Pi and other SBCs); ``not recorded`` elsewhere."""
+    try:
+        name = Path(path).read_bytes().replace(b"\0", b"").decode("utf-8", "replace").strip()
+    except OSError:
+        return NOT_RECORDED
+    return name or NOT_RECORDED
+
+
+def os_name(path: str | Path = "/etc/os-release") -> str:
+    """The distribution's ``PRETTY_NAME`` where there is an os-release file, else the platform's OS name and release."""
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except (OSError, UnicodeDecodeError):
+        pass
+    return f"{platform.system()} {platform.release()}"
+
+
 def provenance() -> dict:
     head = _git("rev-parse", "HEAD")
     status = _git("status", "--porcelain")
@@ -393,6 +413,7 @@ def provenance() -> dict:
         "python": platform.python_version(),
         "python_implementation": platform.python_implementation(),
         "packages": pkgs,
+        "os": os_name(),
         "platform": platform.platform(),
         "machine": platform.machine(),
         "processor": platform.processor() or NOT_RECORDED,
@@ -400,7 +421,7 @@ def provenance() -> dict:
         "physical_cpus": psutil.cpu_count(logical=False) or NOT_RECORDED,
         "memory_total_gib": mem_total,
         "hostname_sha256_8": hashlib.sha256(socket.gethostname().encode()).hexdigest()[:8],
-        "board_model": NOT_RECORDED,
+        "board_model": board_model(),
         "power": NOT_RECORDED,
         "run_provenance_helper": NOT_RECORDED + " (issue #25 helper not used; fields recorded directly)",
     }
@@ -488,7 +509,8 @@ def run(a: argparse.Namespace, *, pipeline_factory: Callable[[object, str | None
             "target_hardware": False if is_host else NOT_RECORDED,
             "claim": ("HOST measurement: paced REPLAY on the development host. NOT Raspberry Pi / "
                       "companion-computer evidence." if is_host else
-                      f"paced REPLAY measured on '{label}' (as stated by the operator; board model {NOT_RECORDED})"),
+                      f"paced REPLAY measured on '{label}' (label stated by the operator; board model read from the "
+                      f"device tree: {board_model()})"),
             "input_capture_environment": input_environment(tlog),
             "scope": "IDS pipeline compute only (framing, features, detectors, fusion, optional ML); "
                      "no serial driver, no event store, no dashboard",

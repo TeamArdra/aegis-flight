@@ -10,7 +10,8 @@ Writes into one run directory, so a bridge run can be audited and replayed after
 
 A frame row is ``{"t_ns", "raw", "verdict"}`` with ``raw`` hex of the original bytes and ``verdict`` one of
 ``forwarded`` (byte-identical), ``dropped``, ``rewritten`` (then ``out`` lists the hex of what was sent) or
-``consumed`` (a management command the bridge handled itself; never forwarded).
+``consumed`` (a management command the bridge handled itself; never forwarded). ``queue_dropped`` is present when
+the policy let the frame through but the send queue never wrote it, and says why.
 
 The forwarding path only appends to an in-memory queue; a writer thread does the file I/O, so archiving can never
 delay a frame. If the queue overflows (``max_queue``) rows are dropped and counted in ``stats()['dropped_rows']``;
@@ -80,13 +81,18 @@ class BridgeRunArchive:
                 return
             self._q.append((name, row))
 
-    def frame(self, direction: str, t_ns: int, raw: bytes, out: list[bytes], send_failed: int = 0) -> None:
+    def frame(self, direction: str, t_ns: int, raw: bytes, out: list[bytes], send_failed: int = 0,
+              queue_dropped: str | None = None) -> None:
         """One received frame and what the bridge did with it (``direction`` is ``down`` or ``up``). ``verdict`` is the
-        policy's decision; ``send_failed`` (only when > 0) counts output frames the far link did not accept, so a
-        ``forwarded`` frame that never reached the wire is not mistaken for a delivered one."""
+        policy's decision; ``send_failed`` (only when > 0) counts output frames the far link did not accept, and
+        ``queue_dropped`` (only when set) says why the send queue never wrote one (``hal/egress.py``), so a
+        ``forwarded`` frame that never reached the wire is not mistaken for a delivered one. On a started bridge a row
+        is written when the frame's fate is known, so rows are not strictly in ``t_ns`` order."""
         row: dict[str, Any] = {"t_ns": t_ns, "raw": raw.hex()}
         if send_failed:
             row["send_failed"] = int(send_failed)
+        if queue_dropped:
+            row["queue_dropped"] = queue_dropped
         if not out:
             row["verdict"] = "dropped"
         elif len(out) == 1 and out[0] == raw:

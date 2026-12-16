@@ -7,10 +7,14 @@ fc_rtscts: false                # hardware flow control on UART FC link
 gcs_port: /dev/ttyUSB0          # serial device, socket://..., or "auto" (unused in side-tap)
 gcs_baud: 57600                 # integer baud rate or "auto"
 gcs_rtscts: false
+# inline only: write no faster than this to the GCS port, in bytes/s (null = off). Set it a little below what the radio
+# carries if the serial port accepts bytes faster than that; measure the link first.
+gcs_max_bytes_per_s: null
 allow_url: false
 
 # Strict mode separation (#58): passive sends 0 bytes on FC & GCS links.
 defense_mode: passive
+allow_hardware_active_ips: false
 mgmt_enable: false
 fail_closed_uplink_commands: true
 semantic_firewall_enabled: true

@@ -41,6 +41,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Protocol
 
 from pymavlink.dialects.v20 import common as mav2
@@ -57,7 +58,7 @@ from ..detectors.crossend import (
 from ..mitigation.actuator import MavlinkActuator
 from ..mitigation.controller import MitigationController
 from ..mitigation.inline_policy import _COMMAND_MSGIDS, CONTROL_MSGIDS, InlinePolicy
-from ..mitigation.types import DefenseMode
+from ..mitigation.types import DefenseMode, MitigationState
 from ..model_integrity import MISSING as _MODEL_MISSING
 from ..model_integrity import OK as _MODEL_OK
 from ..model_integrity import check_model as _check_model
@@ -66,7 +67,19 @@ from ..proxy.hooks import FrameContext
 from ..proxy.transport import split_frames
 from ..sources.mavlink_live import GcsSideDatagram, LiveMavlinkSource
 from ..sources.mavlink_serial import may_reach_vehicle
+from .egress import (
+    FAILED,
+    PROTECTED,
+    PURGED,
+    SENT,
+    EgressLimits,
+    EgressWriter,
+    Pacer,
+    classify,
+    percentiles_ms,
+)
 from .mgmt_channel import MAX_CMD_AGE_S, FrameSender, MgmtChannel, drop_label, is_mgmt_command
+from .rx_overflow import rx_overflow_counters
 
 UPLINK_FAIL_CLOSED_MSGIDS = CONTROL_MSGIDS | _COMMAND_MSGIDS
 log = logging.getLogger(__name__)
@@ -105,6 +118,34 @@ class TapTransport:
     def close(self) -> None:
         return None
 
+
+def _outcome_fields(outcome: str) -> dict[str, str]:
+    """Archive fields for a frame the send queue dropped (a write the link refused is just ``sent: false``)."""
+    return {} if outcome in (SENT, FAILED) else {"queue_dropped": outcome}
+
+
+def _display_state(mode: DefenseMode, state: MitigationState) -> str:
+    """Human-accurate state label for operators: non-active postures never mitigate."""
+    if mode == DefenseMode.ACTIVE_IPS or state == MitigationState.NOMINAL:
+        return state.value
+    if state == MitigationState.AUTO_MITIGATING:
+        return "INTRUSION_DETECTED" if mode == DefenseMode.PASSIVE else "ADVISORY_ALERTING"
+    if state == MitigationState.SAFE_HOLD:
+        return "SUSTAINED_INTRUSION" if mode == DefenseMode.PASSIVE else "HOLD_RECOMMENDED"
+    return "PILOT_TAKEOVER_REQUIRED"
+
+
+class _Pending:
+    """One received frame whose output is still in a send queue: its archive row and latency wait for its fate."""
+
+    __slots__ = ("direction", "stamp", "raw", "out", "t0", "left", "wrote", "failed", "queue_dropped")
+
+    def __init__(self, direction: str, stamp: int, raw: bytes, out: list[bytes], t0: int) -> None:
+        self.direction, self.stamp, self.raw, self.out, self.t0 = direction, stamp, raw, out, t0
+        self.left = len(out)
+        self.wrote = False
+        self.failed = 0
+        self.queue_dropped: str | None = None
 
 
 def _is_statustext(frame: bytes) -> bool:
@@ -167,13 +208,31 @@ class InlineIpsBridge:
         model_path: str | None = None,
         allow_unverified_model: bool = False,
         allow_active_on_hardware: bool = False,
+        allow_unsigned_active_on_hardware: bool = False,
+        gcs_max_bytes_per_s: float | None = None,
+        egress_limits: EgressLimits | None = None,
+        close_drain_s: float = 0.5,
+        extra_crc: dict[int, int] | None = None,
     ) -> None:
+        if gcs_max_bytes_per_s is not None:
+            Pacer(gcs_max_bytes_per_s)  # refuse a bad rate before anything is created
+        self._gcs_rate = gcs_max_bytes_per_s
+        self._egress_limits = egress_limits or EgressLimits()
+        self._close_drain_s = float(close_drain_s)
+        self._extra_crc = dict(extra_crc) if extra_crc is not None else None
+        # send queues and their writer threads; None until start(), and pump_once() then sends inline
+        self._writers: dict[str, EgressWriter] | None = None
+        self._count_lock = threading.Lock()  # counters that both writer threads (or a writer and another) update
+        self._age_ms: dict[str, deque[float]] = {"down": deque(maxlen=20000), "up": deque(maxlen=20000)}
+        self._counter_frame_epoch = 0  # advanced on leaving ACTIVE_IPS: older queued counter-frames are void
         self.fc, self.gcs = fc, gcs
         self._mgmt_in_passive = bool(mgmt_enable)
         # IPS on a real serial flight controller is a deliberate, construction-time opt-in (never a run-time switch) and needs
         # a signing key; PASSIVE / ADVISORY (the IDS) are unaffected and never write to the FC either way
         self._allow_hw_active = bool(allow_active_on_hardware)
+        self._allow_unsigned_hw_active = bool(allow_unsigned_active_on_hardware)
         self._hw_active_key_present = secret_key is not None
+        self._allow_unsigned_from_trusted = bool(allow_unsigned_from_trusted)
         self._refuse_active_on_device(mode)
         # receive-only-compatible filtering of the uplink (docs/VEHICLE_UPLINK_FILTER.md): fixed at construction, never a
         # posture, and nothing at run time (status API, management channel) can switch it on or off
@@ -234,13 +293,17 @@ class InlineIpsBridge:
             max_age_s=signing_max_age_s, state_path=signing_state_path,
             contested_policy=contested_policy, replay_memory=replay_memory,
             semantic_firewall_enabled=semantic_firewall_enabled,
+            fail_closed_uplink_commands=self.fail_closed_uplink_commands,
         )
         # the bridge's own signed commands (counter-commands to the FC) are stamped from the signed traffic it has seen, not from
         # its wall clock: a companion computer without RTC / internet has an arbitrary clock and the FC rejects stale timestamps
         self.controller.actuator.set_timestamp_source(self.policy.next_signing_timestamp)
         self.on_alarm = on_alarm
         self.archive = archive  # hal.run_archive.BridgeRunArchive: raw frames/decisions/actions (issue #25)
-        self._alarm_enc = MavlinkActuator(sysid=1, compid=192, secret_key=secret_key)
+        vsys = vehicle_sysids if vehicle_sysids is not None else tuple(proto.get("expected_sysids", (1,)))
+        bridge_sysid = int(vsys[0]) if vsys else 1
+        self._bridge_sysid = bridge_sysid
+        self._alarm_enc = MavlinkActuator(sysid=bridge_sysid, compid=192, secret_key=secret_key)
         self.alarms_sent = 0
         self._apply_enforcement()
         self.policy.lockout_failopen_s = filter_lockout_failopen_s
@@ -262,24 +325,16 @@ class InlineIpsBridge:
         self._last_gpi: bytes | None = None
         self._last_gpi_sent: bytes | None = None
         self._crossend_next_ns = 0
-        # ONE encoder / sequence counter / signer for the whole sysid 1 compid 191 stream (cross-end + management)
-        self._sender = FrameSender(secret_key)
+        # ONE encoder / sequence counter / signer for the whole bridge_sysid / compid 191 stream (cross-end + management)
+        self._sender = FrameSender(secret_key, sysid=bridge_sysid)
         self.crossend_sent = 0
         self.unsigned_acknowledged = bool(unsigned_acknowledged)
         self._last_analyse_wall: float | None = None
         self._seen_action: dict[str, Any] | None = None
-        vsys = vehicle_sysids if vehicle_sysids is not None else tuple(proto.get("expected_sysids", (1,)))
-        mgmt_send = self.gcs.send
-        if archive is not None:  # evidence run: the management stream to the GCS is archived like every other output
-            def mgmt_send(frame: bytes) -> bool:
-                t = self._clock_ns()
-                ok = self.gcs.send(frame)
-                archive.action(t, "mgmt", "gcs", frame, sent=bool(ok))  # the row records whether it left the bridge
-                return ok
         self.mgmt = MgmtChannel(
-            mgmt_send, self._sender, self, alerts_enabled=gcs_alerts, alert_min_interval_s=alert_min_interval_s,
+            self._send_mgmt, self._sender, self, alerts_enabled=gcs_alerts, alert_min_interval_s=alert_min_interval_s,
             status_interval_s=mgmt_status_interval_s, max_bytes_per_s=mgmt_max_bytes_per_s, mgmt_key=mgmt_key,
-            flight_signing=secret_key is not None, vehicle_sysid=vsys[0],
+            flight_signing=secret_key is not None, vehicle_sysid=bridge_sysid,
             state_path=mgmt_state_path, audit_path=audit_log_path, lock_posture_file=lock_posture_file,
             max_cmd_age_s=mgmt_max_cmd_age_s, clock=mgmt_clock)
         self._stop = threading.Event()
@@ -307,6 +362,14 @@ class InlineIpsBridge:
     # -- lifecycle ----------------------------------------------------------- #
 
     def start(self) -> InlineIpsBridge:
+        # the transports are looked up at every call, as inline sending does
+        self._writers = {
+            "down": EgressWriter("ips-send-gcs", lambda data: self.gcs.send(data), limits=self._egress_limits,
+                                 max_bytes_per_s=self._gcs_rate),
+            "up": EgressWriter("ips-send-fc", lambda data: self.fc.send(data), limits=self._egress_limits),
+        }
+        for writer in self._writers.values():
+            writer.start()
         for name, target in (("ips-forward", self._forward_loop), ("ips-analyse", self._analyse_loop)):
             th = threading.Thread(target=target, name=name, daemon=True)
             th.start()
@@ -315,7 +378,18 @@ class InlineIpsBridge:
 
     def threads_healthy(self) -> bool:
         """Return True iff every launched worker thread is still alive."""
-        return bool(self._threads) and all(th.is_alive() for th in self._threads)
+        return (bool(self._threads) and all(th.is_alive() for th in self._threads)
+                and all(writer.alive for writer in (self._writers or {}).values()))
+
+    def _close_writers(self) -> None:
+        """Give both queues one shared deadline to empty, then discard (and count) what is left."""
+        if self._writers is None:
+            return
+        deadline = time.monotonic() + self._close_drain_s
+        for writer in self._writers.values():
+            writer.drain(deadline)
+        for writer in self._writers.values():
+            writer.close(drain_s=0.0)
 
     def close(self) -> None:
         self._stop.set()
@@ -324,6 +398,7 @@ class InlineIpsBridge:
         for th in self._threads:
             if th is not threading.current_thread():
                 th.join(timeout=2.0)
+        self._close_writers()  # before the archive closes and before the ports do
         self.policy.flush()
         self.controller.actuator.flush_state()
         if self.anchor_writer is not None and self.store is not None:
@@ -440,9 +515,18 @@ class InlineIpsBridge:
             raise ValueError(f"active-ips is refused on FC port {self.fc.port!r}: a serial device may be a physical "
                              "flight controller (receive-only); use a socket:// SITL link, or opt in explicitly with "
                              "allow_active_on_hardware / --allow-hardware-active-ips")
+        if getattr(self, "_allow_unsigned_hw_active", False):
+            return
         if not getattr(self, "_hw_active_key_present", False):
             raise ValueError(f"active-ips on the physical FC port {self.fc.port!r} requires a signing key: an unsigned "
                              "link cannot stop a counter-tracking forger and the bridge would act on spoofable evidence")
+        if getattr(self, "_allow_unsigned_from_trusted", False) or getattr(
+            getattr(self, "policy", None), "allow_unsigned_from_trusted", False
+        ):
+            raise ValueError(
+                f"active-ips on the physical FC port {self.fc.port!r} refuses signing_permissive / "
+                "allow_unsigned_from_trusted: unsigned trusted-sysid frames are spoofable"
+            )
 
     def _ips_may_write_fc(self) -> bool:
         """Single choke point for every IPS-originated FC write (counter-commands). The IDS postures (PASSIVE /
@@ -466,6 +550,10 @@ class InlineIpsBridge:
         self._apply_enforcement()
         if self.controller.mode != DefenseMode.ACTIVE_IPS:
             self.unsigned_acknowledged = False
+            # no queued counter-frame may reach the vehicle now (a write already inside send() cannot be recalled)
+            self._counter_frame_epoch += 1
+            for writer in (self._writers or {}).values():
+                writer.purge()
         if self.controller.mode != before:
             self.mgmt.posture_changed(self.controller.mode.value, origin)
 
@@ -497,6 +585,81 @@ class InlineIpsBridge:
         with pol._lock:
             pol._contested_until.clear()
             pol._alarms.clear()
+
+    # -- sending ------------------------------------------------------------- #
+
+    def _send_own(self, direction: str, frame: bytes, on_done: Callable[[str], None], *,
+                  guard: Callable[[], bool] | None = None, purgeable: bool = False) -> bool:
+        """Send a frame the bridge wrote itself ('down' = to the GCS side, 'up' = to the FC). ``on_done(outcome)``
+        is told once what became of it. True: written (inline) or accepted into the send queue (started bridge)."""
+        if self._writers is None:
+            if guard is not None and not guard():
+                on_done(PURGED)
+                return False
+            ok = bool((self.gcs if direction == "down" else self.fc).send(frame))
+            on_done(SENT if ok else FAILED)
+            return ok
+        parsed, _bad = split_frames(frame)
+        msgid = parsed[0].msgid if parsed else -1
+        return self._writers[direction].put(frame, msgid, (self._bridge_sysid, 191, msgid), PROTECTED, on_done,
+                                            guard=guard, purgeable=purgeable)
+
+    def _send_mgmt(self, frame: bytes) -> bool:
+        """The management channel's way out (GCS side only). In an evidence run each frame is archived like every other
+        output, with whether it left the bridge."""
+        t = self._clock_ns() if self.archive is not None else 0
+        queued = self._writers is not None
+
+        def done(outcome: str) -> None:
+            if self.archive is not None:
+                self.archive.action(t, "mgmt", "gcs", frame, sent=outcome == SENT, **_outcome_fields(outcome))
+            if queued and outcome == FAILED:  # inline, the channel sees send() return False and counts it itself
+                with self._count_lock:
+                    self.mgmt.send_failures += 1
+
+        return self._send_own("down", frame, done)
+
+    def _count_forwarded(self, down: bool, msgid: int, raw: bytes) -> None:
+        if down:
+            self.forwarded_down += 1
+            if msgid == GPI_MSGID:
+                self._last_gpi = raw  # the cross-end summary describes only what was written to the GCS link
+        else:
+            self.forwarded_up += 1
+
+    def _queue_frame(self, pending: _Pending, sysid: int, compid: int, msgid: int) -> None:
+        """Hand one received frame's output to the other link's send queue."""
+        assert self._writers is not None
+        writer = self._writers[pending.direction]
+        cls = classify(msgid)
+        for raw in pending.out:
+            writer.put(raw, msgid, (sysid, compid, msgid), cls, partial(self._forward_done, pending, raw, msgid))
+
+    def _forward_done(self, pending: _Pending, raw: bytes, msgid: int, outcome: str) -> None:
+        down = pending.direction == "down"
+        with self._count_lock:
+            if outcome == SENT:
+                self._count_forwarded(down, msgid, raw)
+                pending.wrote = True
+            elif outcome == FAILED:
+                self.send_failures += 1
+                pending.failed += 1
+            else:
+                pending.queue_dropped = outcome
+            pending.left -= 1
+            last = pending.left == 0
+        if outcome == SENT:
+            self._age_ms[pending.direction].append((self._clock_ns() - pending.stamp) / 1e6)
+        if last:
+            self._frame_finished(pending)
+
+    def _frame_finished(self, pending: _Pending) -> None:
+        if self.archive is not None:  # after the send: the row says whether the verdict actually reached the wire
+            self.archive.frame(pending.direction, pending.stamp, pending.raw, pending.out,
+                               send_failed=pending.failed,
+                               **({"queue_dropped": pending.queue_dropped} if pending.queue_dropped else {}))
+        if pending.wrote or pending.failed:
+            self._lat_us.append((time.perf_counter_ns() - pending.t0) / 1000.0)
 
     # -- forwarding ---------------------------------------------------------- #
 
@@ -550,16 +713,18 @@ class InlineIpsBridge:
         for sysid in self.policy.take_alarms():
             text = f"AEGIS: two senders using sysid {sysid} on the uplink"
             alarm = self._alarm_enc.encode_statustext(text, severity=4)
-            t = self._clock_ns()
-            ok = self.gcs.send(alarm)
-            if self.archive is not None:
-                self.archive.action(t, "alarm", "gcs", alarm, text=text, sent=bool(ok))
-            if ok:
-                self.alarms_sent += 1
-            else:
-                self.send_failures += 1
+            self._send_own("down", alarm, partial(self._alarm_done, self._clock_ns(), alarm, text))
             if self.on_alarm is not None:
                 self.on_alarm(text)
+
+    def _alarm_done(self, t: int, alarm: bytes, text: str, outcome: str) -> None:
+        if self.archive is not None:
+            self.archive.action(t, "alarm", "gcs", alarm, text=text, sent=outcome == SENT, **_outcome_fields(outcome))
+        with self._count_lock:
+            if outcome == SENT:
+                self.alarms_sent += 1
+            elif outcome == FAILED:
+                self.send_failures += 1
 
     def _handle(self, stamp: int, data: bytes, direction: str) -> int:
         frames, _bad = split_frames(data)
@@ -655,22 +820,20 @@ class InlineIpsBridge:
                 with contextlib.suppress(Exception):
                     for verdict, oraw, osys, omsg in policy.take_observed():
                         self.mgmt.note_observed(drop_label(oraw, osys, omsg, direction), verdict)
+            n += 1
+            if self._writers is not None and out:
+                self._queue_frame(_Pending(direction, stamp, fr.raw, list(out), t0), fr.sysid, fr.compid, fr.msgid)
+                continue
             failed = 0
             for raw in out:
                 if send(raw):
-                    if down:
-                        self.forwarded_down += 1
-                        if fr.msgid == GPI_MSGID:
-                            self._last_gpi = raw
-                    else:
-                        self.forwarded_up += 1
+                    self._count_forwarded(down, fr.msgid, raw)
                 else:
                     self.send_failures += 1
                     failed += 1
             if self.archive is not None:  # after the send: the row says whether the verdict actually reached the wire
                 self.archive.frame(direction, stamp, fr.raw, list(out), send_failed=failed)
             lat_append((perf_ns() - t0) / 1000.0)
-            n += 1
         return n
 
     def _forward_loop(self) -> None:
@@ -745,25 +908,34 @@ class InlineIpsBridge:
                         log.error("event-log write failed (%d rows lost so far)", self.store_rows_lost, exc_info=True)
         mode = self.controller.mode
         if mode == DefenseMode.ACTIVE_IPS:  # PASSIVE / ADVISORY never write counter-frames (ADVISORY alerts go via mgmt.alert())
+            epoch = self._counter_frame_epoch
             for frame in act.counter_frames:
                 is_txt = _is_statustext(frame)
                 # corrective commands go to the flight controller; a STATUSTEXT warning is for the pilot's GCS
                 # (the FC does not relay a STATUSTEXT it receives), so it goes to the GCS side only
-                link = self.gcs if is_txt else self.fc
-                target_link = "gcs" if link is self.gcs else "fc"
-                if link is self.fc and not self._ips_may_write_fc():
-                    self.send_failures += 1
-                    continue  # defence in depth: an IPS write to the FC that the gate does not permit is never sent
-                t = self._clock_ns()
-                ok = link.send(frame)
-                if self.archive is not None:
-                    self.archive.action(t, "counter_frame", target_link, frame, sent=bool(ok))
-                self._log_action(t / 1e9, "inline_ips", "counter_frame", target_link,
-                                 f"bytes={len(frame)} sent={bool(ok)}")
-                if ok:
-                    self.counter_frames_sent += 1
-                else:
-                    self.send_failures += 1
+                direction = "down" if is_txt else "up"
+                target_link = "gcs" if is_txt else "fc"
+                guard = partial(self._counter_frame_allowed, epoch, to_fc=not is_txt)
+                self._send_own(direction, frame,
+                               partial(self._counter_frame_done, self._clock_ns(), frame, target_link),
+                               guard=guard, purgeable=True)
+
+    def _counter_frame_allowed(self, epoch: int, *, to_fc: bool = True) -> bool:
+        if epoch != self._counter_frame_epoch or self.controller.mode != DefenseMode.ACTIVE_IPS:
+            return False
+        return (not to_fc) or self._ips_may_write_fc()
+
+    def _counter_frame_done(self, t: int, frame: bytes, target_link: str, outcome: str) -> None:
+        sent = outcome == SENT
+        if self.archive is not None:
+            self.archive.action(t, "counter_frame", target_link, frame, sent=sent, **_outcome_fields(outcome))
+        why = "".join(f" {k}={v}" for k, v in _outcome_fields(outcome).items())
+        self._log_action(t / 1e9, "inline_ips", "counter_frame", target_link, f"bytes={len(frame)} sent={sent}{why}")
+        with self._count_lock:
+            if sent:
+                self.counter_frames_sent += 1
+            elif outcome == FAILED:
+                self.send_failures += 1
 
     def _announce_actions(self) -> None:
         """One short STATUSTEXT per NEW controller action (the history is capped: new entries are found by identity)."""
@@ -801,15 +973,19 @@ class InlineIpsBridge:
         with self._sender.lock:
             frame = self._sender.build(lambda e: e.memory_vect_encode(
                 MARKER_ADDRESS, MARKER_VER, MARKER_TYPE, pack_summary(vals, self._secret_key)))
-            ok = self.gcs.send(frame)
-            if self.archive is not None:
-                self.archive.action(now, "crossend", "gcs", frame, sent=bool(ok))
+            ok = self._send_own("down", frame, partial(self._crossend_done, now, frame))
             if ok:
                 self._sender.commit()
+        return ok
+
+    def _crossend_done(self, t: int, frame: bytes, outcome: str) -> None:
+        if self.archive is not None:
+            self.archive.action(t, "crossend", "gcs", frame, sent=outcome == SENT, **_outcome_fields(outcome))
+        with self._count_lock:
+            if outcome == SENT:
                 self.crossend_sent += 1
-                return True
-        self.send_failures += 1
-        return False
+            elif outcome == FAILED:
+                self.send_failures += 1
 
     def _analyse_loop(self) -> None:
         # the vehicle's own downlink may legitimately be unsigned (ArduPilot over USB, or FC-side signing off): without
@@ -818,7 +994,8 @@ class InlineIpsBridge:
         # the GCS side are tapped as GcsSideDatagram, which never gets the exemption (see _handle).
         self._source = LiveMavlinkSource(self.tap, sample_rate_hz=self.rate_hz, origin="start",
                                          secret_key=self._secret_key,
-                                         unsigned_allowed_sysids=frozenset(self.policy.vehicle_sysids))
+                                         unsigned_allowed_sysids=frozenset(self.policy.vehicle_sysids),
+                                         extra_crc=self._extra_crc)
         try:
             for tick in self._source.stream():
                 if self._stop.is_set():
@@ -844,16 +1021,20 @@ class InlineIpsBridge:
             return round(lat[min(len(lat) - 1, int(q * len(lat)))], 1) if lat else None
 
         return {
-            "mode": self.controller.mode.value, "state": self.controller.state.value, "vehicle_filter": self._vehicle_filter,
+            "mode": self.controller.mode.value, "state": self.controller.state.value,
+            "display_state": _display_state(self.controller.mode, self.controller.state),
+            "mitigation_active": self.controller.mode == DefenseMode.ACTIVE_IPS and self.controller.state != MitigationState.NOMINAL,
+            "vehicle_filter": self._vehicle_filter,
             "vehicle_filter_state": self.policy.filter_state,
             "frames": {"down": self.frames_down, "up": self.frames_up,
                        "forwarded_down": self.forwarded_down, "forwarded_up": self.forwarded_up,
                        "dropped_down": self.dropped_down, "dropped_up": self.dropped_up,
                        "uplink_fail_closed_drops": self.uplink_fail_closed_drops,
                        "send_failures": self.send_failures, "tap_overflow": self.tap.dropped_overflow,
-                       "forged_vehicle_up": self.forged_vehicle_up},
+                       "forged_vehicle_up": self.forged_vehicle_up, **rx_overflow_counters(self.fc, self.gcs)},
             "latency_us": {"p50": pct(0.50), "p95": pct(0.95), "max": round(lat[-1], 1) if lat else None,
                            "samples": len(lat)},
+            "egress": self.egress_stats(),
             "policy": self.policy.stats(),
             "semantic_firewall": self.policy.semantic_stats(),
             "signing_observed": self.policy.observed_stats(),
@@ -867,6 +1048,13 @@ class InlineIpsBridge:
             "mgmt": self.mgmt.stats(),
             "topology": self.topology_info(),
         }
+
+    def egress_stats(self) -> dict[str, dict[str, Any] | None]:
+        """Per direction: what the send queue holds, wrote and dropped, and the age of forwarded frames from their
+        receive stamp to write completed. None for a bridge that was not started (it sends inline)."""
+        if self._writers is None:
+            return {"down": None, "up": None}
+        return {d: {**writer.stats(), "age_ms": percentiles_ms(self._age_ms[d])} for d, writer in self._writers.items()}
 
     def topology_info(self) -> dict[str, Any]:
         from .topology_status import bridge_topology

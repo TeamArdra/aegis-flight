@@ -128,6 +128,11 @@ class PhysicsDetector(Detector):
         self.snr_spread_min_db = float(p.get("snr_spread_min_db", 1.5))
         self.snr_min_sats = int(p.get("snr_min_sats", 8))
         self.vel_disagree_ms = float(p.get("gps_ekf_vel_disagree_ms", 3.0))
+        # GNSS receiver RF integrity thresholds (GPS_RAW_INT eph/epv/vel_acc & relative constellation drop)
+        self.gps_eph_max_m = float(p.get("gps_eph_max_m", 4.2))
+        self.gps_epv_max_m = float(p.get("gps_epv_max_m", 6.5))
+        self.gps_vel_acc_max_ms = float(p.get("gps_vel_acc_max_ms", 1.6))
+        self.gps_sats_rel_drop_min = int(p.get("gps_sats_rel_drop_min", 4))
         # Mission-path check (2026-10-28): UNCALIBRATED engineering defaults (docs/DETECTION.md).
         self.mission_xtrack_alert_m = float(p.get("mission_xtrack_alert_m", 60.0))
         self.mission_hysteresis_ticks = int(p.get("mission_hysteresis_ticks", 5))
@@ -160,6 +165,8 @@ class PhysicsDetector(Detector):
         self._last_pos_t: float | None = None
         self._pos_resid_streak: int = 0
         self._pos_resid_evaluated: bool = False
+        self._prev_armed: bool | None = None
+        self._disarmed_at: float | None = None
 
     @staticmethod
     def _advance_sample(count: int, last_t: float | None, t: float) -> tuple[int, float]:
@@ -358,7 +365,19 @@ class PhysicsDetector(Detector):
             evidence.append(f"implausible acceleration {frame.accel_ms2:.1f} m/s²")
 
         # ---- battery dynamics (telemetry manipulation) ----
-        if batt_ready and frame.battery_v_rise > self.batt_rise:
+        # Track armed -> disarmed transition: cutting motor current on landing causes legitimate
+        # LiPo voltage rebound (+1.5..+4.5 V) for ~5 s; suppress battery_v_rise only during that window.
+        armed_now = frame.snapshot.armed
+        if self._prev_armed is True and armed_now is False:
+            self._disarmed_at = frame.t
+        elif armed_now is True:
+            self._disarmed_at = None
+        if armed_now is not None:
+            self._prev_armed = armed_now
+        in_disarm_rebound = (
+            self._disarmed_at is not None and 0.0 <= (frame.t - self._disarmed_at) <= 5.0
+        )
+        if batt_ready and not in_disarm_rebound and frame.battery_v_rise > self.batt_rise:
             s = ramp(frame.battery_v_rise, self.batt_rise, self.batt_rise * 4)
             bump(AttackType.TELEMETRY_MANIPULATION, max(0.5, s))
             evidence.append(f"battery voltage rose {frame.battery_v_rise:.2f} V (implausible)")
@@ -482,6 +501,53 @@ class PhysicsDetector(Detector):
                 evidence.append(
                     f"GPS_RAW_INT velocity differs from EKF velocity by {vd:.1f} m/s "
                     f"> {self.vel_disagree_ms:.0f} m/s"
+                )
+        # ---- GNSS receiver RF integrity (eph/epv/vel_acc & adaptive constellation drop) ----
+        # Gate on a valid 3D fix (fix_type >= 3 when reported) so an ordinary fix dropout
+        # (fix_type < 3, where ArduPilot reports eph=99.99 m and satellites=0) is handled by
+        # the protocol GNSS fix-loss (DOS) rule rather than false-alarming GPS_SPOOFING (M4).
+        fix_type = frame.snapshot.gps_fix_type
+        has_3d_fix = fix_type is None or fix_type >= 3
+        if getattr(frame, "gps_fix_ever_valid", False) and has_3d_fix:
+            eph = getattr(frame, "gps_eph_m", None)
+            if eph is not None and self.gps_eph_max_m > 0.0 and eph >= self.gps_eph_max_m:
+                signals["gps_eph_m"] = eph
+                bump(gs, max(0.6, ramp(eph, self.gps_eph_max_m, self.gps_eph_max_m * 2.0)))
+                evidence.append(
+                    f"GPS_RAW_INT eph {eph:.2f} m ≥ {self.gps_eph_max_m:.1f} m "
+                    "(severe horizontal DOP degradation)"
+                )
+            epv = getattr(frame, "gps_epv_m", None)
+            if epv is not None and self.gps_epv_max_m > 0.0 and epv >= self.gps_epv_max_m:
+                signals["gps_epv_m"] = epv
+                bump(gs, max(0.6, ramp(epv, self.gps_epv_max_m, self.gps_epv_max_m * 2.0)))
+                evidence.append(
+                    f"GPS_RAW_INT epv {epv:.2f} m ≥ {self.gps_epv_max_m:.1f} m "
+                    "(severe vertical DOP degradation)"
+                )
+            vacc = getattr(frame, "gps_vel_acc_ms", None)
+            if vacc is not None and self.gps_vel_acc_max_ms > 0.0 and vacc >= self.gps_vel_acc_max_ms:
+                signals["gps_vel_acc_ms"] = vacc
+                bump(gs, max(0.65, ramp(vacc, self.gps_vel_acc_max_ms, self.gps_vel_acc_max_ms * 2.5)))
+                evidence.append(
+                    f"GPS_RAW_INT vel_acc {vacc:.2f} m/s ≥ {self.gps_vel_acc_max_ms:.1f} m/s "
+                    "(RF carrier/Doppler anomaly)"
+                )
+            sdrop = int(getattr(frame, "gps_sats_rel_drop", 0))
+            cur_sats = frame.snapshot.satellites
+            rf_degraded = (
+                (cur_sats is not None and cur_sats <= 7)
+                or (eph is not None and eph >= 3.0)
+                or (epv is not None and epv >= 5.0)
+                or (vacc is not None and vacc >= 1.2)
+                or sdrop >= 8
+            )
+            if self.gps_sats_rel_drop_min > 0 and sdrop >= self.gps_sats_rel_drop_min and rf_degraded:
+                signals["gps_sats_rel_drop"] = float(sdrop)
+                bump(gs, max(0.6, ramp(float(sdrop), float(self.gps_sats_rel_drop_min), float(self.gps_sats_rel_drop_min * 2))))
+                evidence.append(
+                    f"GPS constellation drop: -{sdrop} sats from flight baseline "
+                    f"(≥ {self.gps_sats_rel_drop_min})"
                 )
 
     def _mission_rule(

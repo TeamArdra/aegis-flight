@@ -47,6 +47,11 @@ _LINK_GAP_S = 2.0
 # Both messages of a cross-message consistency pair (battery, heading / yaw) must be this fresh to be compared;
 # 3 s covers a 1 Hz stream on a radio-limited link.
 _XMSG_FRESH_S = 3.0
+# Symmetric time window around each VFR_HUD when comparing heading against ATTITUDE.yaw, plus the cap on
+# signed yawspeed projection |ws * (t_att - t_hdg)| across that small offset.
+_HDG_ATT_WINDOW_S = 0.20
+_HDG_NEAR_WINDOW_S = 0.06
+_HDG_MAX_PROJ_DEG = 15.0
 # Estimator state (ADDITIVE, 2026-10-25; v2 2026-10-26). EKF_STATUS_REPORT (ardupilotmega id 193)
 # says whether the autopilot's estimator has a horizontal position solution. In CONST_POS_MODE, or
 # with neither the absolute nor the relative horizontal-position bit, its velocity output is not a
@@ -223,6 +228,15 @@ class FeatureFrame:
     gps_baro_alt_bias_corrected_diff_m: float | None = None
     learned_baro_offset_m: float | None = None
     control_accel_residual_ms2: float | None = None
+    # ADDITIVE: per-message heartbeat flood rate and bad-CRC/BAD_DATA rate. NOT in ML_FEATURES.
+    heartbeat_rate_hz: float = 0.0
+    bad_frame_rate_hz: float = 0.0
+    # ADDITIVE: GNSS receiver RF integrity (GPS_RAW_INT eph/epv/vel_acc & adaptive constellation drop). NOT in ML_FEATURES.
+    gps_eph_m: float | None = None
+    gps_epv_m: float | None = None
+    gps_vel_acc_ms: float | None = None
+    gps_sats_rel_drop: int = 0
+    gps_fix_ever_valid: bool = False
 
     @property
     def battery_v_rate_abs(self) -> float:
@@ -301,9 +315,16 @@ class FeatureExtractor:
         self._signed = 0
         self._unsigned = 0
         self._last_heartbeat_t = -1e9
+        self._hb_times: deque[float] = deque(maxlen=512)
+        self._bad_times: deque[float] = deque(maxlen=512)
         self._last_gps_t = -1e9
         self._gps_raw_seen = False
         self._ever_valid_gps_fix = False
+        self._gps_eph_m: float | None = None
+        self._gps_epv_m: float | None = None
+        self._gps_vel_acc_ms: float | None = None
+        self._gps_qual_t = -1e9
+        self._sats_baseline: deque[int] = deque(maxlen=60)
         self._expected_msgs = 0.0  # for loss estimate
         self._last_ekf_t = -1e9
         self._ekf_flags: int | None = None
@@ -326,6 +347,9 @@ class FeatureExtractor:
         self._att_repeat = 0
         self._att_t = -1e9
         self._hdg_t = -1e9
+        self._att_hist: deque[tuple[float, float, float]] = deque(maxlen=512)
+        self._vfr_hist: deque[tuple[float, float]] = deque(maxlen=512)
+        self._hdg_eval_t = -1e9
 
         # navigation bookkeeping
         # residual increments as parallel deques (sum() over a deque of floats == the old sum over
@@ -436,6 +460,11 @@ class FeatureExtractor:
 
     def update(self, msg: MessageEnvelope) -> None:
         t = msg.recv_time
+        if msg.msgname == "BAD_DATA" or msg.msgid < 0:
+            self._bad_times.append(t)
+            return
+        if msg.msgname == "HEARTBEAT":
+            self._hb_times.append(t)
         src = (msg.sysid, msg.compid)
         rts = self._recv_times
         if rts and t < rts[-1]:
@@ -545,6 +574,9 @@ class FeatureExtractor:
                 self._att_repeat = self._att_repeat + 1 if key == self._att_key else 0
                 self._att_key = key
                 self._att_t = t
+                self._att_hist.append(
+                    (t, math.degrees(f["yaw"]) % 360.0, math.degrees(f["yawspeed"]))
+                )
         elif name == "VFR_HUD":
             if _all_finite(f.get("groundspeed"), f.get("heading"), f.get("throttle"), f.get("alt"), f.get("climb")):
                 self._hdg_t = t
@@ -553,6 +585,7 @@ class FeatureExtractor:
                 self.snapshot.throttle = float(f["throttle"])
                 self.snapshot.baro_alt = f["alt"]
                 self.snapshot.vertical_speed = f["climb"]
+                self._vfr_hist.append((t, float(f["heading"]) % 360.0))
         elif name == "SYS_STATUS":
             if _all_finite(f.get("voltage_battery"), f.get("battery_remaining")):
                 self.snapshot.battery_voltage = f["voltage_battery"] / 1000.0
@@ -572,6 +605,15 @@ class FeatureExtractor:
             self.snapshot.gps_fix_type = int(f.get("fix_type", 0))
             eph = f.get("eph", 0)
             self.snapshot.hdop = (eph / 100.0) if _all_finite(eph) else 0.0
+            self._gps_qual_t = t
+            if _all_finite(eph) and 0 < int(eph) < 65535:
+                self._gps_eph_m = int(eph) / 100.0
+            epv = f.get("epv")
+            if epv is not None and _all_finite(epv) and 0 < int(epv) < 65535:
+                self._gps_epv_m = int(epv) / 100.0
+            vel_acc = f.get("vel_acc")
+            if vel_acc is not None and _all_finite(vel_acc) and 0 < int(vel_acc) < 4294967295:
+                self._gps_vel_acc_ms = int(vel_acc) / 1000.0
             sats = self.snapshot.satellites
             # a jump counts only with a 3D fix on BOTH reports: satellites returning after a fix
             # loss (or leaving with it) is receiver recovery / jamming, handled by other rules
@@ -584,6 +626,10 @@ class FeatureExtractor:
                 if not valid:
                     self._prev_valid = False
             else:
+                if valid and sats >= 6:
+                    # Only grow/update baseline when not in a sudden sharp drop so an attack can't drag baseline down
+                    if len(self._sats_baseline) < 10 or sats >= sorted(self._sats_baseline)[len(self._sats_baseline) // 2] - 2:
+                        self._sats_baseline.append(sats)
                 if self._prev_sats is not None and valid and self._prev_valid and sats != self._prev_sats:
                     self._sat_jump = abs(sats - self._prev_sats)
                     self._sat_jump_t = t
@@ -858,10 +904,7 @@ class FeatureExtractor:
         batt_msg = None
         if self._batt_pack_v is not None and t - self._batt_pack_t <= _XMSG_FRESH_S and t - self._sys_batt_t <= _XMSG_FRESH_S:
             batt_msg = abs(snap.battery_voltage - self._batt_pack_v)
-        hdg_yaw = None
-        if t - self._att_t <= _XMSG_FRESH_S and t - self._hdg_t <= _XMSG_FRESH_S:
-            d = abs((math.degrees(snap.yaw) - snap.heading) % 360.0)
-            hdg_yaw = min(d, 360.0 - d)
+        hdg_yaw = self._compute_heading_yaw_diff(t)
         att_repeat = self._att_repeat if t - self._att_t <= _XMSG_FRESH_S else 0
 
         # ---- command ----
@@ -977,6 +1020,22 @@ class FeatureExtractor:
             gps_baro_alt_bias_corrected_diff_m=bias_corrected_alt_diff,
             learned_baro_offset_m=self._baro_offset_m,
             control_accel_residual_ms2=self._constdet_resid_ema,
+            heartbeat_rate_hz=float(sum(1 for ts in self._hb_times if t - 1.0 <= ts <= t)),
+            bad_frame_rate_hz=sum(1 for ts in self._bad_times if t - 2.0 <= ts <= t) / 2.0,
+            gps_eph_m=self._gps_eph_m if (t - self._gps_qual_t) <= _LINK_GAP_S else None,
+            gps_epv_m=self._gps_epv_m if (t - self._gps_qual_t) <= _LINK_GAP_S else None,
+            gps_vel_acc_ms=self._gps_vel_acc_ms if (t - self._gps_qual_t) <= _LINK_GAP_S else None,
+            gps_sats_rel_drop=(
+                max(0, sorted(self._sats_baseline)[len(self._sats_baseline) // 2] - snap.satellites)
+                if (
+                    len(self._sats_baseline) >= 10
+                    and snap.satellites is not None
+                    and sorted(self._sats_baseline)[len(self._sats_baseline) // 2] >= 8
+                    and (t - self._gps_qual_t) <= _LINK_GAP_S
+                )
+                else 0
+            ),
+            gps_fix_ever_valid=self._ever_valid_gps_fix,
         )
 
     def _update_gnss_clock(self, t: float, usec_raw: object) -> None:
@@ -1000,6 +1059,51 @@ class FeatureExtractor:
             self._gnss_clock_offset_ema = 0.95 * self._gnss_clock_offset_ema + 0.05 * offset
 
     # -- small numeric helpers --------------------------------------------- #
+
+    def _heading_pair_diff(self, th: float, heading_deg: float) -> float | None:
+        """Worst |projected ATTITUDE.yaw - VFR_HUD.heading| over nearby and bracketing ATTITUDEs."""
+        in_win = [a for a in self._att_hist if abs(a[0] - th) <= _HDG_ATT_WINDOW_S]
+        if not in_win:
+            return None
+        # Include all ATTITUDEs within +/-_HDG_NEAR_WINDOW_S (catches interleaved fake+real ATTITUDE pairs while
+        # bounding dt*yawspeed projection error on fast multirotor turns) plus closest before/after within window.
+        cands = [a for a in in_win if abs(a[0] - th) <= _HDG_NEAR_WINDOW_S]
+        before = [a for a in in_win if a[0] < th]
+        if before:
+            b = max(before, key=lambda a: a[0])
+            if b not in cands:
+                cands.append(b)
+        after = [a for a in in_win if a[0] > th]
+        if after:
+            af = min(after, key=lambda a: a[0])
+            if af not in cands:
+                cands.append(af)
+        worst = 0.0
+        for ta, ya, ws in cands:
+            shift = max(-_HDG_MAX_PROJ_DEG, min(_HDG_MAX_PROJ_DEG, ws * (ta - th)))
+            d = abs(((ya - shift) - heading_deg) % 360.0)
+            diff = min(d, 360.0 - d)
+            if diff > worst:
+                worst = diff
+        return worst
+
+    def _compute_heading_yaw_diff(self, t: float) -> float | None:
+        """Compare each recent VFR_HUD.heading with time-aligned ATTITUDE.yaw using signed yawspeed projection."""
+        if (
+            t - self._att_t > _XMSG_FRESH_S
+            or t - self._hdg_t > _XMSG_FRESH_S
+            or not self._vfr_hist
+            or not self._att_hist
+        ):
+            self._hdg_eval_t = t
+            return None
+        cutoff = self._hdg_eval_t - _HDG_ATT_WINDOW_S
+        to_check = [(th, h) for th, h in self._vfr_hist if th >= cutoff]
+        if not to_check:
+            to_check = [self._vfr_hist[-1]]
+        self._hdg_eval_t = t
+        diffs = [d for th, h in to_check if (d := self._heading_pair_diff(th, h)) is not None]
+        return max(diffs) if diffs else None
 
     @staticmethod
     def _rate(hist: deque[tuple[float, float]]) -> float:

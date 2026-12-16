@@ -29,10 +29,12 @@ from .hal.auto_port import (
     discover_mavlink_ports,
     probe_serial_port_passive,
 )
+from .hal.egress import egress_notice
 from .hal.hw_watchdog import HardwareWatchdog
 from .hal.inline_ips import InlineIpsBridge
 from .hal.run_archive import FILES as ARCHIVE_FILES
 from .hal.run_archive import BridgeRunArchive
+from .hal.rx_overflow import rx_overflow_counters, rx_overflow_notice
 from .hal.side_tap import SideTapRunner
 from .hal.status_server import BridgeStatusServer
 from .hal.watchdog import SystemdNotifier
@@ -48,6 +50,7 @@ from .logging import EventStore
 from .logging.anchors import AnchorWriter
 from .logging.rotation import prune_rotated_files
 from .run_provenance import DirtyTreeError, begin_run, finish_run, write_manifest
+from .sources.mavlink_live import PX4_SITL_EXTRA_CRC
 from .sources.mavlink_serial import SerialMavlinkTransport, may_reach_vehicle
 
 DEFAULT_RUN_ROOT = "onboard_runs"
@@ -80,6 +83,8 @@ class OnboardConfig:
     gcs_rtscts: bool = False
     allow_url: bool = False
     defense_mode: str = "passive"
+    allow_hardware_active_ips: bool = False
+    allow_unsigned_hardware_active_ips: bool = False
     fail_closed_uplink_commands: bool = True
     semantic_firewall_enabled: bool = True
     config_dir: str | None = None
@@ -112,6 +117,8 @@ class OnboardConfig:
     ekf_secondary: bool = False
     contested_policy: str = "alert"
     replay_memory: int = 4096
+    gcs_max_bytes_per_s: float | None = None
+    extra_crc: str = "px4"
     status_host: str = "127.0.0.1"
     status_port: int = 8090
     status_interval_s: float = 5.0
@@ -220,6 +227,12 @@ def load_onboard_config(path: str | Path | None = None) -> OnboardConfig:
         gcs_rtscts=_parse_bool(raw.get("gcs_rtscts", False), "gcs_rtscts"),
         allow_url=_parse_bool(raw.get("allow_url", False), "allow_url"),
         defense_mode=str(raw.get("defense_mode", "passive")),
+        allow_hardware_active_ips=_parse_bool(
+            raw.get("allow_hardware_active_ips", False), "allow_hardware_active_ips"
+        ),
+        allow_unsigned_hardware_active_ips=_parse_bool(
+            raw.get("allow_unsigned_hardware_active_ips", False), "allow_unsigned_hardware_active_ips"
+        ),
         fail_closed_uplink_commands=_parse_bool(
             raw.get("fail_closed_uplink_commands", True), "fail_closed_uplink_commands"
         ),
@@ -264,6 +277,12 @@ def load_onboard_config(path: str | Path | None = None) -> OnboardConfig:
         ekf_secondary=_parse_bool(raw.get("ekf_secondary", False), "ekf_secondary"),
         contested_policy=str(raw.get("contested_policy", "alert")),
         replay_memory=int(raw.get("replay_memory", 4096)),
+        gcs_max_bytes_per_s=(
+            None
+            if raw.get("gcs_max_bytes_per_s") is None
+            else float(raw["gcs_max_bytes_per_s"])
+        ),
+        extra_crc=str(raw.get("extra_crc", "px4")).strip().lower() or "px4",
         status_host=str(raw.get("status_host", "127.0.0.1")),
         status_port=int(raw.get("status_port", 8090)),
         status_interval_s=float(raw.get("status_interval_s", 5.0)),
@@ -339,19 +358,31 @@ def _validate_onboard(
 ) -> tuple[bytes | None, bytes | None, str | None, FirmwareAllowlist | None]:
     if cfg.topology not in ("inline", "side-tap"):
         raise ValueError(f"invalid topology {cfg.topology!r}; expected 'inline' or 'side-tap'")
+    if cfg.extra_crc not in ("px4", "none"):
+        raise ValueError(f"invalid extra_crc {cfg.extra_crc!r}; expected 'px4' or 'none'")
     if cfg.defense_mode not in ("passive", "advisory", "active-ips"):
         raise ValueError(f"invalid defense_mode {cfg.defense_mode!r}")
     if cfg.topology == "side-tap" and cfg.defense_mode != "passive":
         raise ValueError("side-tap topology is strictly receive-only and requires defense_mode='passive'")
+    rate = cfg.gcs_max_bytes_per_s
+    if rate is not None and not 0.0 < rate < float("inf"):
+        raise ValueError(f"gcs_max_bytes_per_s must be a finite number of bytes/s > 0, or null (got {rate!r})")
 
     fc_p = resolved_fc_port or cfg.fc_port
     gcs_p = resolved_gcs_port if resolved_gcs_port is not None else cfg.gcs_port
     if cfg.topology == "inline" and fc_p == gcs_p and fc_p.lower() != "auto":
         raise ValueError("fc_port and gcs_port must differ")
-    if cfg.defense_mode == "active-ips" and may_reach_vehicle(fc_p):
+    if cfg.defense_mode == "active-ips" and may_reach_vehicle(fc_p) and not cfg.allow_hardware_active_ips:
         raise ValueError(
-            f"refusing defense_mode='active-ips' on fc_port {fc_p}: serial links are receive-only"
+            f"refusing defense_mode='active-ips' on fc_port {fc_p}: serial links are receive-only "
+            "(opt in explicitly with allow_hardware_active_ips / --allow-hardware-active-ips and signing_key_file)"
         )
+    if cfg.allow_hardware_active_ips and may_reach_vehicle(fc_p) and not cfg.allow_unsigned_hardware_active_ips:
+        if cfg.allow_unsigned or cfg.signing_permissive or not cfg.signing_key_file:
+            raise ValueError(
+                f"refusing allow_hardware_active_ips on fc_port {fc_p}: requires strict signing_key_file "
+                "(allow_unsigned and signing_permissive are refused on hardware active-ips)"
+            )
     if cfg.vehicle_uplink_filter and cfg.defense_mode == "active-ips":
         raise ValueError("vehicle_uplink_filter cannot be combined with active-ips")
     if cfg.dashboard.enabled and not _is_loopback(cfg.dashboard.host):
@@ -414,11 +445,21 @@ def _start_dashboard_child(cfg: OnboardConfig) -> subprocess.Popen[bytes] | None
 
 
 def _open_serial_transport(
-    port: str, baud: int, *, allow_url: bool, rtscts: bool
+    port: str,
+    baud: int,
+    *,
+    allow_url: bool,
+    rtscts: bool,
+    extra_crc: dict[int, int] | None = None,
+    stale_reopen_s: float | None = None,
 ) -> SerialMavlinkTransport:
     kwargs: dict[str, Any] = {"baudrate": baud, "allow_url": allow_url, "accept_unverified_ids": True}
+    if extra_crc is not None:
+        kwargs["extra_crc"] = extra_crc
     if rtscts:
         kwargs["rtscts"] = True
+    if stale_reopen_s is not None:
+        kwargs["stale_reopen_s"] = stale_reopen_s
     return SerialMavlinkTransport(port, **kwargs)
 
 
@@ -570,11 +611,21 @@ def run_onboard(
         key, mgmt_key, token, allowlist = _validate_onboard(
             cfg, resolved_fc_port=fc_port, resolved_gcs_port=gcs_port
         )
-        fc = _open_serial_transport(fc_port, fc_baud, allow_url=cfg.allow_url, rtscts=cfg.fc_rtscts)
+        extra_crc = PX4_SITL_EXTRA_CRC if cfg.extra_crc == "px4" else None
+        fc = _open_serial_transport(
+            fc_port,
+            fc_baud,
+            allow_url=cfg.allow_url,
+            rtscts=cfg.fc_rtscts,
+            extra_crc=extra_crc,
+            stale_reopen_s=5.0,
+        )
         gcs: SerialMavlinkTransport | None = None
         if cfg.topology == "inline":
             assert gcs_port is not None and gcs_baud is not None
-            gcs = _open_serial_transport(gcs_port, gcs_baud, allow_url=cfg.allow_url, rtscts=cfg.gcs_rtscts)
+            gcs = _open_serial_transport(
+                gcs_port, gcs_baud, allow_url=cfg.allow_url, rtscts=cfg.gcs_rtscts, extra_crc=extra_crc
+            )
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         print(f"aegis onboard: {exc}", file=sys.stderr)
         return 2
@@ -619,19 +670,21 @@ def run_onboard(
 
     try:
         if cfg.topology == "side-tap":
-            bridge: InlineIpsBridge | SideTapRunner = SideTapRunner(
-                fc,
-                config_dir=cfg.config_dir,
-                store=store,
-                run_id=run_id,
-                secret_key=key,
-                firmware_dir=cfg.firmware_dir,
-                firmware_allowlist=allowlist,
-                firmware_recheck_s=cfg.firmware_recheck_s,
-                anchor_writer=anchor_writer,
-                archive=archive,
-                on_alarm=lambda m: print(f"aegis onboard: ALARM {m}", flush=True),
-            )
+            sidetap_kwargs: dict[str, Any] = {
+                "config_dir": cfg.config_dir,
+                "store": store,
+                "run_id": run_id,
+                "secret_key": key,
+                "firmware_dir": cfg.firmware_dir,
+                "firmware_allowlist": allowlist,
+                "firmware_recheck_s": cfg.firmware_recheck_s,
+                "anchor_writer": anchor_writer,
+                "archive": archive,
+                "on_alarm": lambda m: print(f"aegis onboard: ALARM {m}", flush=True),
+            }
+            if "extra_crc" in inspect.signature(SideTapRunner.__init__).parameters:
+                sidetap_kwargs["extra_crc"] = extra_crc
+            bridge: InlineIpsBridge | SideTapRunner = SideTapRunner(fc, **sidetap_kwargs)
         else:
             assert gcs is not None
             bridge_kwargs: dict[str, Any] = {
@@ -676,6 +729,10 @@ def run_onboard(
                 bridge_kwargs["gcs_alerts"] = True if cfg.gcs_alerts is None else cfg.gcs_alerts
                 bridge_kwargs["mgmt_status_interval_s"] = cfg.mgmt_status_interval_s
                 bridge_kwargs["crossend_interval_s"] = cfg.crossend_interval_s
+            if "gcs_max_bytes_per_s" in bridge_params:
+                bridge_kwargs["gcs_max_bytes_per_s"] = cfg.gcs_max_bytes_per_s
+            if "extra_crc" in bridge_params:
+                bridge_kwargs["extra_crc"] = extra_crc
             if "firmware_allowlist" in bridge_params:
                 bridge_kwargs["firmware_allowlist"] = allowlist
             if "anchor_writer" in bridge_params:
@@ -684,6 +741,10 @@ def run_onboard(
                 bridge_kwargs["fail_closed_uplink_commands"] = cfg.fail_closed_uplink_commands
             if "semantic_firewall_enabled" in bridge_params:
                 bridge_kwargs["semantic_firewall_enabled"] = cfg.semantic_firewall_enabled
+            if "allow_active_on_hardware" in bridge_params:
+                bridge_kwargs["allow_active_on_hardware"] = cfg.allow_hardware_active_ips
+            if "allow_unsigned_active_on_hardware" in bridge_params:
+                bridge_kwargs["allow_unsigned_active_on_hardware"] = cfg.allow_unsigned_hardware_active_ips
             bridge = InlineIpsBridge(fc, gcs, **bridge_kwargs)
     except ValueError as exc:
         print(f"aegis onboard: {exc}", file=sys.stderr)
@@ -716,6 +777,15 @@ def run_onboard(
     status_srv: BridgeStatusServer | None = None
     dash_proc: subprocess.Popen[bytes] | None = None
     rc = 0
+    overflow_seen: dict[str, int] = {}
+    egress_seen: dict[str, int] = {}
+
+    def report_loss() -> None:  # defined before the try: the finally block calls it after any start-up failure
+        egress_stats = getattr(bridge, "egress_stats", None)  # a side-tap sends nothing
+        for notice in (rx_overflow_notice(rx_overflow_counters(bridge.fc, getattr(bridge, "gcs", None)), overflow_seen),
+                       egress_notice(egress_stats(), egress_seen) if egress_stats is not None else None):
+            if notice:
+                print(f"aegis onboard: {notice}", flush=True)
 
     try:
         if cfg.status_port > 0:
@@ -754,6 +824,7 @@ def run_onboard(
                 rc = 1
                 break
             notifier.watchdog()
+            report_loss()
             try:
                 bridge.rotate_store(
                     max_bytes=cfg.retention.max_db_bytes,
@@ -796,6 +867,7 @@ def run_onboard(
         if status_srv is not None:
             status_srv.close()
         bridge.close()
+        report_loss()  # loss since the last check
         with bridge._store_lock, contextlib.suppress(Exception):
             if bridge.store is not None:
                 bridge.store.close()
@@ -810,6 +882,7 @@ def run_onboard(
                 "gcs_port": gcs_port,
                 "defense_mode": cfg.defense_mode,
                 "signing": key is not None,
+                "gcs_max_bytes_per_s": cfg.gcs_max_bytes_per_s,
                 "final_status": bridge.status(),
                 "archive": archive_stats,
             }

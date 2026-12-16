@@ -32,6 +32,7 @@ THROTTLE_BITS = {
 NOW_MASK = 0xF
 EVER_MASK = 0xF0000
 COUNTER_KEYS = ("frames_down", "frames_up", "dropped_down", "dropped_up", "send_failures", "tap_overflow",
+                "rx_overflow_down", "rx_overflow_up", "queue_dropped_down", "queue_dropped_up",
                 "analyser_decisions", "analyser_alerts", "analyser_errors")
 DEFAULT_PATTERN = r"aegis.*ips-bridge"
 _SHELLS = {"bash", "sh", "dash", "ssh", "sshd", "sudo", "timeout", "pi_monitor.py"}
@@ -83,11 +84,22 @@ def rss_slope(samples: list[tuple[float, float]], warmup_s: float = 0.0) -> floa
 def extract_status(st: dict[str, Any]) -> dict[str, Any]:
     """Flatten the bridge /status JSON to the counters and gauges this tool tracks."""
     fr, an, lat = st.get("frames") or {}, st.get("analyser") or {}, st.get("latency_us") or {}
+
+    def queue_dropped(direction: str) -> int | None:
+        """Frames the bridge's send queue dropped because the link did not keep up (None: no send queue)."""
+        link = (st.get("egress") or {}).get(direction)
+        if not link:
+            return None
+        return sum(link.get(k, 0) for k in ("dropped_thinned", "dropped_expired", "dropped_full",
+                                            "dropped_protected", "dropped_heartbeat_cap"))
+
     return {
         "mode": st.get("mode"), "state": st.get("state"),
         "frames_down": fr.get("down"), "frames_up": fr.get("up"),
         "dropped_down": fr.get("dropped_down"), "dropped_up": fr.get("dropped_up"),
         "send_failures": fr.get("send_failures"), "tap_overflow": fr.get("tap_overflow"),
+        "rx_overflow_down": fr.get("rx_overflow_down"), "rx_overflow_up": fr.get("rx_overflow_up"),
+        "queue_dropped_down": queue_dropped("down"), "queue_dropped_up": queue_dropped("up"),
         "analyser_decisions": an.get("decisions"), "analyser_alerts": an.get("alerts"),
         "analyser_errors": an.get("errors"),
         "latency_p50_us": lat.get("p50"), "latency_p95_us": lat.get("p95"), "latency_max_us": lat.get("max"),

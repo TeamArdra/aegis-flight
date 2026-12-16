@@ -7,14 +7,22 @@
 protocol:
   auto_rate_baseline: true
   startup_grace_s: 3.0
+  # Real ArduCopter streams HEARTBEAT at 1 Hz; 15 Hz cap catches boot-time heartbeat floods cleanly.
+  max_heartbeat_rate_hz: 15.0
   # Explicit live-profile GNSS policy (Decision D3): never-acquired fix reports score-0 coverage.
   gnss_never_acquired_policy: coverage
+features:
+  # Slow online barometer offset tracking prevents false GPS/baro alarms from real outdoor baro drift.
+  learn_baro_offset: true
+  baro_offset_alpha: 0.05
 physics:
   yaw_course_enabled: false
   # cross-message checks (battery SYS_STATUS vs BATTERY_STATUS, attitude repeat, VFR_HUD heading vs ATTITUDE yaw):
   # replace the frozen-attitude coverage lost by yaw_course_enabled=false; they stay inert until both messages of a
   # pair are on the link, so a stream without BATTERY_STATUS / VFR_HUD is unaffected.
   xmsg_checks: true
+  use_learned_baro_offset: true
+  cusum_enabled: true
   battery_rise_v: 1.05
 anomaly:
   # Stage-1 simulator Isolation Forest does not transfer to ArduCopter SITL timing/rate distributions (#49);
@@ -23,3 +31,7 @@ anomaly:
 fusion:
   # Even if an uncalibrated ML model is forced on, require corroboration from protocol/physics/integrity (#49).
   ml_require_corroboration: true
+  # Opt-in sustained-ML persistence gate (0 = off by default so uncalibrated streams never false-alarm;
+  # set e.g. ml_persist_ticks: 15 with a vehicle-calibrated realaug model to boost stealth RF spoofing recall).
+  ml_persist_ticks: 0
+  ml_persist_score: 0.85
