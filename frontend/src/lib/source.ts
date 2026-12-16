@@ -2,10 +2,10 @@
 // decides anything — the backend derives `environment` (never user-settable) and the link `state`
 // (backend/engine.py link_status); this module only words them, so the dashboard cannot present
 // simulated, replayed or stale data as live physical telemetry. Pure functions (frontend/tests/).
-import type { Environment, GpsLink, LinkStatus } from "../types";
+import type { BridgeRemote, Environment, GpsLink, LinkStatus } from "../types";
 
 export interface EnvView {
-  badge: Environment | "—";
+  badge: Environment | "JETSON" | "—";
   label: string;
   footer: string;
   telemetryNote: string;
@@ -77,7 +77,20 @@ const UNKNOWN_VIEW: EnvView = {
   controls: false,
 };
 
-export function envView(env: Environment | null | undefined): EnvView {
+const JETSON_LIVE_VIEW: EnvView = {
+  badge: "JETSON",
+  label: "Jetson Orin Nano · Pixhawk 6X",
+  footer: "Live telemetry from Pixhawk 6X via onboard Jetson Orin Nano inline bridge over 900 MHz LR900 radio.",
+  telemetryNote: "live Pixhawk 6X telemetry · Jetson inline bridge",
+  trackNote: "live positions · Pixhawk 6X",
+  distanceNote: "Flight path · Pixhawk 6X (Jetson LR900)",
+  emptyAlerts: NON_SIM_EMPTY,
+  clockLabel: "Flight clock",
+  controls: false,
+};
+
+export function envView(env: Environment | null | undefined, bridgeRemote?: BridgeRemote | null): EnvView {
+  if (env === "SITL" && bridgeRemote?.present) return JETSON_LIVE_VIEW;
   return (env && VIEWS[env]) || UNKNOWN_VIEW;
 }
 

@@ -22,6 +22,14 @@ from .base import Detector, ramp
 command_name_from_id = lru_cache(maxsize=1024)(_command_name_from_id)
 
 _NEVER_SEEN_S = 999.0  # FeatureExtractor sentinel age for "no such message received yet"
+# Protocol messages / commands that legitimately throttle ArduPilot/PX4 telemetry streams (M3).
+_STARVATION_SUPPRESS_MSGS = frozenset({
+    "PARAM_VALUE", "PARAM_REQUEST_LIST", "PARAM_REQUEST_READ", "PARAM_SET",
+    "MISSION_ITEM", "MISSION_ITEM_INT", "MISSION_REQUEST", "MISSION_REQUEST_INT",
+    "MISSION_COUNT", "MISSION_ACK", "REQUEST_DATA_STREAM",
+})
+_STREAM_RATE_COMMANDS = frozenset({66, 511})  # REQUEST_DATA_STREAM, MAV_CMD_SET_MESSAGE_INTERVAL
+_STARVATION_SUPPRESS_HOLD_S = 5.0
 
 
 class ProtocolDetector(Detector):
@@ -115,7 +123,17 @@ class ProtocolDetector(Detector):
         # flood limit, which is never relaxed) is adopted as the new baseline, at most twice per session.
         self.rate_relearn_s = float(p.get("rate_relearn_s", 30.0))
         self._plateau: list[tuple[float, float]] = []
+        self._plateau_dips = 0
         self._relearns = 0
+        # Per-message heartbeat flood, telemetry-stream starvation (suspension DoS), and corrupt/bad-CRC bursts
+        self.max_heartbeat_rate_hz = float(p.get("max_heartbeat_rate_hz", 60.0))
+        self.stream_starvation_ratio = float(p.get("stream_starvation_ratio", 0.15))
+        self.stream_starvation_s = float(
+            p.get("stream_starvation_s", 3.0 if self.auto_rate_baseline else 0.0)
+        )
+        self._starve_since: float | None = None
+        self._starve_suppress_until: float = -1e9
+        self.max_bad_frame_rate_hz = float(p.get("max_bad_frame_rate_hz", 5.0))
         self.semantic_firewall_enabled = bool(p.get("semantic_firewall_enabled", False))
         self.gnss_clock_skew_enabled = bool(p.get("gnss_clock_skew_enabled", False))
         self.gnss_clock_max_jump_s = float(p.get("gnss_clock_max_jump_s", 5.0))
@@ -160,9 +178,20 @@ class ProtocolDetector(Detector):
         )
 
     def _relearn_plateau(self, t: float, rate: float, spike: float) -> None:
-        if self._relearns >= 2 or not (spike < rate < self._cfg_max):
+        if self._relearns >= 2 or rate >= self._cfg_max:
             self._plateau.clear()
+            self._plateau_dips = 0
             return
+        if rate <= spike:
+            # Tolerate up to 2 consecutive shallow dips near the spike boundary so single-tick jitter
+            # does not restart the 30 s plateau timer; deep drops or sustained dips still reset it.
+            if self._plateau and rate >= 0.75 * spike and self._plateau_dips < 2:
+                self._plateau_dips += 1
+                return
+            self._plateau.clear()
+            self._plateau_dips = 0
+            return
+        self._plateau_dips = 0
         self._plateau.append((t, rate))
         if t - self._plateau[0][0] < self.rate_relearn_s:
             return
@@ -174,6 +203,7 @@ class ProtocolDetector(Detector):
         self.nominal_rate = max(self.nominal_rate, med)
         self._relearns += 1
         self._plateau.clear()
+        self._plateau_dips = 0
         self._learn_note = (f"link message-rate baseline re-learned after a stable plateau: nominal {self.nominal_rate:.0f} msg/s "
                             f"(hard flood limit {self.max_rate:.0f} unchanged)")
 
@@ -205,27 +235,26 @@ class ProtocolDetector(Detector):
             return False
         med = xs[len(xs) // 2] if len(xs) % 2 else 0.5 * (xs[len(xs) // 2 - 1] + xs[len(xs) // 2])
         p95 = xs[min(len(xs) - 1, int(0.95 * len(xs)))]
-        if xs[-1] <= self._cfg_max and p95 > 5.0 * med:
-            # a step, not a flood: a GCS that connected (and asked for its streams) part-way through the window
-            # lifts the rate to a new steady level; adopt that level if the last seconds sit on a stable plateau
+        if xs[-1] <= self._cfg_max and p95 > min(5.0, self.spike_factor) * med:
+            # A step or temporary dip (e.g., GCS connecting part-way through, or ArduPilot slowing telemetry
+            # 4x during a slow mission upload): adopt the final plateau only once it has settled near the
+            # upper rate, otherwise grant one extension window so a slow upload can finish.
             tail = self._stable_tail(frame.t)
-            if tail is None and self._learn_extra == 0.0:
-                # the rate is still moving at the end of the window (the GCS connected moments ago): give the step
-                # one more window to settle instead of judging a ramp
+            tail_med = sorted(tail)[len(tail) // 2] if tail is not None else None
+            tail_settled = tail_med is not None and tail_med >= 0.7 * p95
+            if not tail_settled and self._learn_extra == 0.0:
                 self._learn_extra = self.rate_learn_s
                 self._learn_done = False
                 if frame.msg_rate_hz > 0.0:
                     self._learn_samples.append(float(frame.msg_rate_hz))
                     self._learn_times.append(float(frame.t))
                 return True
-            if tail is not None:
-                tail.sort()
-                med_t = tail[len(tail) // 2]
-                self.nominal_rate = max(self._cfg_nominal, med_t)
-                self.max_rate = max(self._cfg_max, 4.0 * med_t)
+            if tail_settled and tail_med is not None:
+                self.nominal_rate = max(self._cfg_nominal, tail_med)
+                self.max_rate = max(self._cfg_max, 4.0 * tail_med)
                 self._learn_note = (
                     f"link message-rate baseline learned from the final plateau after a step (median {med:.0f} -> "
-                    f"{med_t:.0f} msg/s): nominal {self.nominal_rate:.0f}, flood limit {self.max_rate:.0f} (frozen)"
+                    f"{tail_med:.0f} msg/s): nominal {self.nominal_rate:.0f}, flood limit {self.max_rate:.0f} (frozen)"
                 )
                 return False
         if xs[-1] > self._cfg_max or p95 > 5.0 * med:
@@ -283,6 +312,60 @@ class ProtocolDetector(Detector):
         if self.auto_rate_baseline and self._learn_done and not learning:
             self._relearn_plateau(frame.t, rate, spike)
         signals["msg_rate_hz"] = rate
+
+        # ---- per-message heartbeat flood (defeats boot-time flood during rate learning) ----
+        hb_rate = float(getattr(frame, "heartbeat_rate_hz", 0.0))
+        if self.max_heartbeat_rate_hz > 0.0 and hb_rate > self.max_heartbeat_rate_hz:
+            s = ramp(hb_rate, self.max_heartbeat_rate_hz, self.max_heartbeat_rate_hz * 4.0)
+            bump(AttackType.DOS, max(0.8, s))
+            evidence.append(f"heartbeat flood: {hb_rate:.0f} Hz > {self.max_heartbeat_rate_hz:.0f} Hz")
+        signals["heartbeat_rate_hz"] = hb_rate
+
+        # ---- telemetry-stream starvation / suspension DoS ----
+        # Suppress during legitimate param/mission transfers or after trusted stream-rate requests (M3).
+        _has_xfer_msg = any(
+            m.upper() in _STARVATION_SUPPRESS_MSGS
+            for msgs in source_msgs.values()
+            for m in msgs
+        )
+        _has_trusted_rate_cmd = any(
+            c.command in _STREAM_RATE_COMMANDS
+            and (c.sysid in self.expected_gcs or c.sysid in self.expected_sysids)
+            for c in frame.commands_recent
+        )
+        if _has_xfer_msg or _has_trusted_rate_cmd or bool(getattr(frame, "param_writes_recent", ())):
+            self._starve_suppress_until = max(self._starve_suppress_until, frame.t + _STARVATION_SUPPRESS_HOLD_S)
+        if (
+            self.stream_starvation_s > 0.0
+            and self._learn_done
+            and not learning
+            and self.nominal_rate >= 25.0
+        ):
+            starve_thr = self.nominal_rate * self.stream_starvation_ratio
+            hb_alive = frame.heartbeat_seen is True and frame.heartbeat_age_s <= self.hb_timeout
+            if frame.t <= self._starve_suppress_until:
+                self._starve_since = None
+            elif rate < starve_thr and (rate > 0.0 or hb_alive):
+                if self._starve_since is None:
+                    self._starve_since = frame.t
+                elif (frame.t - self._starve_since) >= self.stream_starvation_s:
+                    bump(AttackType.DOS, 0.75)
+                    evidence.append(
+                        f"telemetry stream starved: {rate:.1f} msg/s < "
+                        f"{self.stream_starvation_ratio * 100:.0f}% of baseline {self.nominal_rate:.0f}"
+                    )
+            else:
+                self._starve_since = None
+
+        # ---- corrupt / bad-CRC frame burst ----
+        bad_rate = float(getattr(frame, "bad_frame_rate_hz", 0.0))
+        if self.max_bad_frame_rate_hz > 0.0 and bad_rate >= self.max_bad_frame_rate_hz:
+            s = ramp(bad_rate, self.max_bad_frame_rate_hz, self.max_bad_frame_rate_hz * 4.0)
+            bump(AttackType.MAVLINK_ANOMALY, max(0.75, s))
+            evidence.append(
+                f"corrupt/bad-CRC frame burst: {bad_rate:.1f}/s >= {self.max_bad_frame_rate_hz:.0f}/s"
+            )
+        signals["bad_frame_rate_hz"] = bad_rate
 
         # ---- sequence gaps (loss / scramble / flood) ----
         if frame.max_seq_gap > self.max_seq_gap:
@@ -638,4 +721,7 @@ class ProtocolDetector(Detector):
         self._learn_done = not self.auto_rate_baseline
         self._learn_note = None
         self._plateau.clear()
+        self._plateau_dips = 0
         self._relearns = 0
+        self._starve_since = None
+        self._starve_suppress_until = -1e9

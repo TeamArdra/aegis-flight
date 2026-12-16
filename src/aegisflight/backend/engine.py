@@ -138,8 +138,13 @@ class LiveEngine:
         self._source_desc_base = self.spec.describe()  # SourceSpec is frozen
         self.cfg = cfg or load_config(self.spec.config_dir)
         self.cfg.simulation["duration_s"] = _LIVE_DURATION_S
-        # ML: Stage-1 behaviour for SIM; never for real/replayed telemetry (SourceSpec refuses it)
-        self.model_path = model_path if self.spec.ml_enabled and Path(model_path).exists() else None
+        # ML: Stage-1 behaviour for SIM; or explicit calibrated_model_path in detector.yaml when anomaly.enabled=true
+        anom_cfg = self.cfg.detector.get("anomaly", {})
+        cal_path = anom_cfg.get("calibrated_model_path") if anom_cfg.get("enabled") else None
+        if cal_path and Path(cal_path).exists():
+            self.model_path: str | None = str(cal_path)
+        else:
+            self.model_path = model_path if self.spec.ml_enabled and Path(model_path).exists() else None
         self.db_path = db_path or "artifacts/aegisflight_live.sqlite"
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -804,7 +809,7 @@ class LiveEngine:
         geographic range or straight-line displacement.
         """
         s = self.pipeline.extractor.snapshot
-        if s.lat is None or s.lon is None:
+        if s.lat is None or s.lon is None or (abs(s.lat) < 1e-6 and abs(s.lon) < 1e-6):
             return
         pos = (s.lat, s.lon)
         if self._last_pos is not None:
@@ -1104,6 +1109,9 @@ class LiveEngine:
             if act.sub_mode == AttackSubMode.TELEM_BATTERY_JUMP and self.mitigation.golden.trusted_battery_v is not None:
                 sanitized_tele["battery_voltage"] = round(self.mitigation.golden.trusted_battery_v, 2)
 
+        bridge_info = self.bridge_remote_info()
+        if self.spec.kind == "udp" and bridge_info.get("present"):
+            source_desc["label"] = "Jetson Orin Nano · Pixhawk 6X (LR900 Inline Bridge)"
         msg = {
             "type": "update",
             "sim": self.is_sim,
@@ -1115,7 +1123,7 @@ class LiveEngine:
             "topology": self.topology,
             "topology_reasons": self.topology_reasons,
             "topology_info": self.topology_info(),
-            "bridge_remote": self.bridge_remote_info(),
+            "bridge_remote": bridge_info,
             "link": self.link_status(),
             "run_id": self._run_id,
             "t": round(t, 2),
@@ -1151,6 +1159,9 @@ class LiveEngine:
         thr = self._last_threat
         source_desc = dict(self.spec.describe())
         source_desc["defense_mode"] = self.mitigation.mode.value
+        bridge_info = self.bridge_remote_info()
+        if self.spec.kind == "udp" and bridge_info.get("present"):
+            source_desc["label"] = "Jetson Orin Nano · Pixhawk 6X (LR900 Inline Bridge)"
         return {
             "running": self.running,
             "error": self._loop_error,
@@ -1163,7 +1174,7 @@ class LiveEngine:
             "topology": self.topology,
             "topology_reasons": self.topology_reasons,
             "topology_info": self.topology_info(),
-            "bridge_remote": self.bridge_remote_info(),
+            "bridge_remote": bridge_info,
             "mitigation": self._last_mitigation_action.to_dict() if self._last_mitigation_action else self._initial_mitigation_dict(),
             "link": self.link_status(),
             "sim_time_s": round(self._sim_t, 1),

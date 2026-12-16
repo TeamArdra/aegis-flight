@@ -49,7 +49,7 @@ function ThreatPanelImpl({ threat, telemetry }: { threat: Threat | null; telemet
           <div className="r-label">Confidence</div>
           <div className="r-value">
             {(threat?.confidence ?? 0).toFixed(2)}
-            <span className="u">heuristic</span>
+            <span className="u" style={{ marginLeft: 5 }}>heuristic</span>
           </div>
         </div>
         <div

@@ -57,7 +57,7 @@ from aegisflight.run_provenance import (
     write_manifest,
 )
 from aegisflight.sources.frame_tap import TapTransport
-from aegisflight.sources.mavlink_live import LiveMavlinkSource
+from aegisflight.sources.mavlink_live import PX4_SITL_EXTRA_CRC, LiveMavlinkSource
 from aegisflight.sources.mavlink_serial import SerialMavlinkTransport
 
 
@@ -101,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     # receive-only monitor: there is no 'active-ips' here; mitigation decisions are reported, never transmitted
     ap.add_argument("--defense-mode", choices=["passive", "advisory"], default="passive",
                     help="defense engine posture (report-only): passive (default) or advisory")
+    ap.add_argument("--extra-crc", choices=["px4", "none"], default="px4",
+                    help="extra MAVLink CRC_EXTRA table for non-dialect frames (default: px4)")
     add_provenance_args(ap)
     a = ap.parse_args(argv)
     if a.gcs_notify and not is_loopback_host(a.gcs_notify_host):
@@ -129,9 +131,11 @@ def main(argv: list[str] | None = None) -> int:
     store = EventStore(db)
     run_id = "serial-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     store.start_run(run_id, label="serial-monitor", meta={"port": a.port, "ml": model is not None, "defense_mode": a.defense_mode})
+    extra_crc = PX4_SITL_EXTRA_CRC if a.extra_crc == "px4" else None
     try:
         tr = SerialMavlinkTransport(a.port, baudrate=a.baud, reconnect=not a.no_reconnect,
-                                    reconnect_interval_s=a.reconnect_interval, allow_url=a.allow_url)
+                                    reconnect_interval_s=a.reconnect_interval, allow_url=a.allow_url,
+                                    extra_crc=extra_crc)
     except ValueError as exc:
         print(f"bad port argument: {exc}", file=sys.stderr)
         store.close()
@@ -146,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.tlog:  # same single consumer: the tap sits between the transport and the source and only reads
         Path(a.tlog).parent.mkdir(parents=True, exist_ok=True)
         tr = TapTransport(tr, clean_tlog=a.tlog)
-    src = LiveMavlinkSource(tr, sample_rate_hz=rate, origin="start")  # a dead-from-start link still ticks
+    src = LiveMavlinkSource(tr, sample_rate_hz=rate, origin="start", extra_crc=extra_crc)  # a dead-from-start link still ticks
     notifier = None
     if a.gcs_notify:
         from aegisflight.mavlink.gcs_notifier import GcsNotifier

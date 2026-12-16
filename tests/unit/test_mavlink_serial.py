@@ -956,6 +956,32 @@ def test_transport_send_writes_and_reports_failures():
     assert tr.send(b"late") is False
 
 
+def test_transport_stale_rx_auto_reopens_zombie_port():
+    first, second = hb(1), att(2)
+    p1 = FakePort([first])  # sends one frame, then silently stalls (b"" forever like rebooted USB-CDC)
+    p2 = FakePort([second])
+    tr, calls = make_tr([p1, p2], stale_reopen_s=0.05, reconnect_interval_s=0.02)
+    with tr:
+        got = collect(tr, 2)
+        assert [d for _, d in got] == [first, second]
+        assert tr.disconnects >= 1 and tr.reconnects >= 1 and calls[0] >= 2
+        assert "stalled" in (tr.last_error or "")
+    assert p1.closed and p2.closed
+
+
+def test_transport_write_fault_triggers_reconnect():
+    p1 = FakePort()
+    p2 = FakePort([hb(7)])
+    tr, calls = make_tr([p1, p2], reconnect_interval_s=0.02)
+    with tr:
+        p1.fail_write = OSError("usb write failed")
+        assert tr.send(b"\xfd\x00") is False and tr.write_errors == 1
+        got = collect(tr, 1)
+        assert [d for _, d in got] == [hb(7)]
+        assert tr.disconnects >= 1 and tr.reconnects >= 1 and calls[0] >= 2
+    assert p1.closed and p2.closed
+
+
 def test_transport_rejects_bad_arguments():
     with pytest.raises(ValueError):
         SerialMavlinkTransport("x", baudrate=0)

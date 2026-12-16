@@ -219,7 +219,10 @@ def _cmd_ips_bridge(args: argparse.Namespace) -> int:
     import json
     import time
 
+    from ..hal.egress import egress_notice
     from ..hal.inline_ips import InlineIpsBridge
+    from ..hal.rx_overflow import rx_overflow_counters, rx_overflow_notice
+    from ..sources.mavlink_live import PX4_SITL_EXTRA_CRC
     from ..sources.mavlink_serial import SerialMavlinkTransport, may_reach_vehicle
 
     if args.fc_port == args.gcs_port:
@@ -235,11 +238,12 @@ def _cmd_ips_bridge(args: argparse.Namespace) -> int:
             print("aegis ips-bridge: --allow-unsigned is refused with active-ips on a physical FC port; provision a "
                   "--signing-key-file.", file=sys.stderr)
             return 2
+    extra_crc = PX4_SITL_EXTRA_CRC if getattr(args, "extra_crc", "px4") == "px4" else None
     try:
         fc = SerialMavlinkTransport(args.fc_port, baudrate=args.fc_baud, allow_url=args.allow_url,
-                                    accept_unverified_ids=True)
+                                    accept_unverified_ids=True, extra_crc=extra_crc)
         gcs = SerialMavlinkTransport(args.gcs_port, baudrate=args.gcs_baud, allow_url=args.allow_url,
-                                     accept_unverified_ids=True)
+                                     accept_unverified_ids=True, extra_crc=extra_crc)
     except ValueError as exc:
         print(f"aegis ips-bridge: {exc}", file=sys.stderr)
         return 2
@@ -355,6 +359,8 @@ def _cmd_ips_bridge(args: argparse.Namespace) -> int:
                                  allow_active_on_hardware=args.allow_hardware_active_ips,
                                  audit_log_path=args.audit_log,
                                  mgmt_enable=bool(args.mgmt_enable),
+                                 gcs_max_bytes_per_s=getattr(args, "gcs_max_bytes_per_s", None),
+                                 extra_crc=extra_crc,
                                  unsigned_acknowledged=args.allow_unsigned and key is None and args.defense_mode == "active-ips",
                                  vehicle_filter=args.vehicle_uplink_filter, filter_override_file=args.filter_override_file,
                                  filter_lockout_failopen_s=args.filter_lockout_failopen_s,
@@ -395,18 +401,30 @@ def _cmd_ips_bridge(args: argparse.Namespace) -> int:
     if args.defense_mode == "active-ips" and key is None:
         print("aegis ips-bridge: NOTICE active-ips without signing acknowledged via --allow-unsigned", flush=True)
     end = None if args.seconds is None else time.monotonic() + args.seconds
+    overflow_seen: dict[str, int] = {}
+    egress_seen: dict[str, int] = {}
+
+    def report_loss() -> None:
+        egress_stats = getattr(bridge, "egress_stats", None)
+        for notice in (rx_overflow_notice(rx_overflow_counters(fc, gcs), overflow_seen),
+                       egress_notice(egress_stats(), egress_seen) if egress_stats is not None else None):
+            if notice:
+                print(f"aegis ips-bridge: {notice}", flush=True)
+
     try:
         while end is None or time.monotonic() < end:
             time.sleep(min(args.status_interval, 0.5) if end is not None else args.status_interval)
             if anchor_writer is not None:
                 anchor_writer.maybe_write(run_id)
             print(json.dumps(bridge.status()), flush=True)
+            report_loss()
     except KeyboardInterrupt:
         pass
     finally:
         if status_srv is not None:
             status_srv.close()
         bridge.close()
+        report_loss()  # loss since the last periodic line, also on a run without --run-dir
         if anchor_writer is not None:
             with contextlib.suppress(Exception):
                 anchor_writer.write_now(run_id, force=True)
@@ -420,7 +438,9 @@ def _cmd_ips_bridge(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001 - the manifest is still written; the archive is marked incomplete
                 archive_stats = {"complete": False, "writer_error": f"{type(exc).__name__}: {exc}"}
             run_prov["bridge"] = {"fc_port": args.fc_port, "gcs_port": args.gcs_port, "defense_mode": args.defense_mode,
-                                  "signing": key is not None, "final_status": bridge.status(),
+                                  "signing": key is not None,
+                                  "gcs_max_bytes_per_s": getattr(args, "gcs_max_bytes_per_s", None),
+                                  "final_status": bridge.status(),
                                   "archive": archive_stats}
             write_manifest(args.run_dir, finish_run(run_prov))
             print(f"aegis ips-bridge: run archived in {args.run_dir} ({run_prov['status']})", flush=True)
@@ -621,6 +641,13 @@ def build_parser() -> argparse.ArgumentParser:
     ib.add_argument("--lock-posture-file", default=None,
                     help="while this file exists remote commands can only RAISE the posture (local override)")
     ib.add_argument("--audit-log", default=None, help="hash-chained JSONL audit log of management commands")
+    ib.add_argument("--gcs-max-bytes-per-s", type=float, default=None,
+                    help="write no faster than this to the GCS port (default: off). Set it a little below what the radio "
+                         "carries when the port accepts bytes faster than that, so the bridge, not the radio, chooses "
+                         "what is lost")
+    ib.add_argument("--extra-crc", choices=["px4", "none"], default="px4",
+                    help="extra MAVLink CRC_EXTRA table for non-dialect frames (px4 verifies msgids 8/290/291/380/410/411/514; "
+                         "default: px4)")
     ib.add_argument("--run-dir", default=None,
                     help="evidence run: archive both directions' raw frames, decisions, actions and run_manifest.json "
                          "here (refuses a dirty tree unless --allow-dirty; the run is then stamped NOT-REPRODUCIBLE)")
@@ -664,6 +691,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="override wiring topology (inline bridge or single-port receive-only side-tap)")
     ob.add_argument("--defense-mode", choices=["passive", "advisory", "active-ips"], default=None,
                     help="override configured defense posture")
+    ob.add_argument("--allow-hardware-active-ips", action="store_true",
+                    help="explicitly opt in to active-ips on a serial FC port (requires signing_key_file)")
     ob.add_argument("--run-dir", default=None, help="override run_root for SQLite/archive output")
     ob.add_argument("--allow-url", action="store_true", help="override allow_url=true for socket:// tests")
     ob.add_argument("--preflight", action="store_true", help="run 0-TX onboard preflight diagnostics and exit")
@@ -749,6 +778,8 @@ def _cmd_onboard(args: argparse.Namespace) -> int:
         cfg.topology = args.topology
     if args.defense_mode is not None:
         cfg.defense_mode = args.defense_mode
+    if args.allow_hardware_active_ips:
+        cfg.allow_hardware_active_ips = True
     if args.run_dir is not None:
         cfg.run_root = args.run_dir
     if args.allow_url:

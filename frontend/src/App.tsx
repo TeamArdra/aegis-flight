@@ -31,7 +31,7 @@ export default function App() {
   const m = live.metrics;
   const chainOk = m?.event_log.chain_ok !== false;
   // every source label below comes from the backend's own report (environment + link state)
-  const env = envView(live.environment);
+  const env = envView(live.environment, live.bridgeRemote);
   const caps = useMemo(
     () => computeCapabilities(live.environment, modeOverride, live.telemetry?.armed),
     [live.environment, modeOverride, live.telemetry?.armed],

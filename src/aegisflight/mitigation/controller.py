@@ -9,7 +9,8 @@ from typing import Any
 
 from ..core.enums import AttackType, DetectorName, Severity
 from ..core.types import ThreatAssessment
-from ..features.extractor import FeatureFrame
+from ..features.extractor import CommandEvent, FeatureFrame
+from ..mavlink.codec import decode_flight_mode
 from .actuator import MavlinkActuator
 from .golden_state import GoldenFlightState
 from .inline_policy import FORCE_MAGIC
@@ -27,9 +28,10 @@ _POSITION_DEPENDENT_MODES = frozenset({
 _MANUAL_PILOT_MODES = frozenset({
     "STABILIZE", "ALT_HOLD", "ACRO", "MANUAL", "FBWA", "QHOVER",
     "ALTCTL", "STABILIZED", "HOLD", "LAND", "RTL", "QLAND", "QRTL",
-    "AUTO_LAND", "AUTO_RTL",
+    "AUTO_LAND", "AUTO_RTL", "LOITER", "POSHOLD",
 })
 _PILOT_MODE_COMMANDS = frozenset({176, 20, 21})  # DO_SET_MODE, NAV_RETURN_TO_LAUNCH, NAV_LAND
+_INJECTABLE_MODE_COMMANDS = frozenset({11, 176, 20, 21})  # SET_MODE, DO_SET_MODE, NAV_RTL, NAV_LAND
 
 
 class MitigationController:
@@ -263,6 +265,22 @@ class MitigationController:
             self._episode_counter_cmds += 1
             self._cmd_budget_window_t.append(t)
 
+    @staticmethod
+    def _command_matches_mode(
+        cmd: CommandEvent, target_mode: str, ap_id: int | None, mv_type: int | None,
+    ) -> bool:
+        """True if a MAVLink mode-changing command targets ``target_mode`` (C2)."""
+        if cmd.command == 20:  # MAV_CMD_NAV_RETURN_TO_LAUNCH
+            return target_mode in ("RTL", "QRTL", "AUTO_RTL")
+        if cmd.command == 21:  # MAV_CMD_NAV_LAND
+            return target_mode in ("LAND", "QLAND", "AUTO_LAND")
+        if cmd.command in (11, 176):  # SET_MODE, MAV_CMD_DO_SET_MODE
+            if len(cmd.params) < 2:
+                return True
+            decoded = decode_flight_mode(ap_id or 3, mv_type or 2, int(cmd.params[1]))
+            return decoded is None or decoded.upper() == target_mode
+        return False
+
     def step(self, frame: FeatureFrame, asmt: ThreatAssessment) -> MitigationAction:
         """Process one decision tick through the mitigation state machine."""
         asmt = self._corroborated(asmt)
@@ -274,15 +292,30 @@ class MitigationController:
             self.actuator.set_vehicle_dialect(ap_id, mv_type)
         is_threat = asmt.threat and asmt.severity.rank >= Severity.SUSPICIOUS.rank
 
-        # Detect direct RC mode-switch override from HEARTBEAT.custom_mode transitions during an active threat
+        # Detect direct RC mode-switch override from HEARTBEAT.custom_mode transitions while mitigating
+        # (including sub-threshold WATCH ticks and LOITER/POSHOLD, H2), while refusing to misclassify
+        # an injected mode command targeting ``cur_fm`` as a pilot override (C2).
         cur_fm = str(frame.snapshot.flight_mode or "").upper() or None
         if cur_fm and cur_fm != "UNKNOWN":
             prev_fm = self._last_observed_flight_mode
             self._last_observed_flight_mode = cur_fm
-            if (is_threat and prev_fm is not None and cur_fm != prev_fm
+            untrusted_targets_cur_fm = any(
+                c.command in _INJECTABLE_MODE_COMMANDS
+                and c.sysid not in self.classifier.allowed_sysids
+                and self._command_matches_mode(c, cur_fm, ap_id, mv_type)
+                for c in frame.commands_recent
+            )
+            active_or_subthreshold = (
+                is_threat
+                or asmt.threat_score > 0.0
+                or asmt.severity.rank >= Severity.WATCH.rank
+            )
+            if (active_or_subthreshold
+                    and prev_fm is not None and cur_fm != prev_fm
                     and frame.snapshot.armed is True
                     and (self._gps_episode or self.state in (MitigationState.AUTO_MITIGATING, MitigationState.SAFE_HOLD))
-                    and cur_fm in _MANUAL_PILOT_MODES):
+                    and cur_fm in _MANUAL_PILOT_MODES
+                    and not untrusted_targets_cur_fm):
                 req_match = (
                     self._ips_requested_mode is not None
                     and self._ips_requested_mode[0] == cur_fm
@@ -351,6 +384,7 @@ class MitigationController:
                               and self.actuator.knows_mode(restore_mode)
                               and self._can_send_command(f"RESTORE_{restore_mode}", t)):
                             counter_frames.append(self.actuator.encode_set_mode(restore_mode))
+                            self._ips_requested_mode = (str(restore_mode).upper(), t)
                             self._record_command(f"RESTORE_{restore_mode}", t)
 
                         # Deactivate sanitizer
@@ -516,6 +550,7 @@ class MitigationController:
                         and self.actuator.knows_mode(params.target_restore_mode)
                         and self._can_send_command(f"RESTORE_{params.target_restore_mode}", t)):
                     counter_frames.append(self.actuator.encode_set_mode(params.target_restore_mode))
+                    self._ips_requested_mode = (str(params.target_restore_mode).upper(), t)
                     self._record_command(f"RESTORE_{params.target_restore_mode}", t)
                     self._add_action(t, "RESTORE_MODE", f"Dispatched counter-command: restored mode {params.target_restore_mode}")
 

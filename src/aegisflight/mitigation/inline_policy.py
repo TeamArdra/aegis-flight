@@ -240,6 +240,7 @@ class InlinePolicy:
         contested_alarm_interval_s: float = 10.0,
         semantic_firewall: SemanticFirewall | None = None,
         semantic_firewall_enabled: bool = True,
+        fail_closed_uplink_commands: bool = False,
     ) -> None:
         if contested_policy not in ("alert", "drop-sensitive"):
             raise ValueError("contested_policy must be 'alert' or 'drop-sensitive'")
@@ -248,6 +249,7 @@ class InlinePolicy:
         self.vehicle_sysids = frozenset(int(s) for s in vehicle_sysids)
         self.cadence_s = float(cadence_s)
         self.dynamic_ttl_s = float(dynamic_ttl_s)
+        self.fail_closed_uplink_commands = bool(fail_closed_uplink_commands)
         self.in_flight_alt_m = float(in_flight_alt_m)
         self.in_flight_speed_ms = float(in_flight_speed_ms)
         self._clock = clock
@@ -544,7 +546,7 @@ class InlinePolicy:
             elif out != [ctx.raw]:
                 self.rewritten += 1
             return out
-        except Exception:  # noqa: BLE001 - fail open
+        except Exception:  # noqa: BLE001 - downlink always fails open so telemetry reaches pilot
             self.hook_errors += 1
             return [ctx.raw]
 
@@ -648,7 +650,9 @@ class InlinePolicy:
                     self.dropped_dynamic += 1
                     return []
             return [ctx.raw]
-        except Exception:  # noqa: BLE001 - fail open
+        except Exception:  # noqa: BLE001 - fail closed on enforced uplink control/command when enabled
+            if self.fail_closed_uplink_commands and self.enforce and ctx.msgid in (CONTROL_MSGIDS | _COMMAND_MSGIDS):
+                raise
             self.hook_errors += 1
             return [ctx.raw]
 

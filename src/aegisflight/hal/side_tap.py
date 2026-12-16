@@ -20,6 +20,8 @@ from ..mitigation.controller import MitigationController
 from ..mitigation.types import DefenseMode
 from ..pipeline import IDSPipeline
 from ..sources.mavlink_live import LiveMavlinkSource
+from .inline_ips import _display_state
+from .rx_overflow import rx_overflow_counters
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +46,7 @@ class SideTapRunner:
         ekf_secondary: bool | None = None,
         archive: Any | None = None,
         on_alarm: Any | None = None,
+        extra_crc: dict[int, int] | None = None,
     ) -> None:
         self.fc = fc
         self.cfg = cfg or load_config(config_dir)
@@ -70,6 +73,7 @@ class SideTapRunner:
         self.archive = archive
         self.on_alarm = on_alarm
         self._secret_key = secret_key
+        self._extra_crc = dict(extra_crc) if extra_crc is not None else None
 
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -170,6 +174,7 @@ class SideTapRunner:
             origin="start",
             secret_key=self._secret_key,
             unsigned_allowed_sysids=unsigned_allowed,
+            extra_crc=self._extra_crc,
         )
         try:
             for tick in self._source.stream():
@@ -204,6 +209,8 @@ class SideTapRunner:
             "mode": "passive",
             "topology_mode": "side-tap",
             "state": self.controller.state.value,
+            "display_state": _display_state(DefenseMode.PASSIVE, self.controller.state),
+            "mitigation_active": False,
             "frames": {
                 "down": frames_rx,
                 "up": 0,
@@ -213,6 +220,7 @@ class SideTapRunner:
                 "dropped_up": 0,
                 "uplink_fail_closed_drops": 0,
                 "send_failures": 0,
+                **rx_overflow_counters(self.fc, None),
             },
             "analyser": {
                 "decisions": self.decisions,

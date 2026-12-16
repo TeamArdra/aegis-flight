@@ -94,6 +94,7 @@ b { font-weight: 600; }
 .env-badge.env-REPLAY { color: var(--accent); border-color: #1f3b4b; }
 .env-badge.env-SITL { color: var(--accent); border-color: #1f3b4b; }
 .env-badge.env-BENCH { color: var(--ok); border-color: #1f4030; }
+.env-badge.env-JETSON { color: var(--ok); border-color: #1f4030; }
 
 .source-bar {
   display: flex; flex-wrap: wrap; gap: 6px 22px;

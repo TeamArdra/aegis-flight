@@ -51,7 +51,7 @@ function AlertsPanelImpl({ alerts, emptyText, count, environment }: {
     <div className="panel" data-testid="alerts-panel">
       <header>
         <span className="panel-title">Incident History & Forensics</span>
-        <span className="panel-note">{count ?? alerts.length} persisted · {environment} · this run</span>
+        <span className="panel-note" style={{ whiteSpace: "nowrap" }}>{count ?? alerts.length} persisted · {environment} · this run</span>
       </header>
 
       {/* Forensic Verification & Export Actions */}

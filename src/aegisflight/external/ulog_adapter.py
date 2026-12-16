@@ -107,7 +107,11 @@ def _gnss(fl: ULogFlight) -> dict[str, np.ndarray] | None:
                 "alt": alt.astype(float),
                 "vn": s.get("vel_n_m_s", np.full(len(lat), np.nan)).astype(float),
                 "ve": s.get("vel_e_m_s", np.full(len(lat), np.nan)).astype(float),
-                "fix": s.get("fix_type", np.full(len(lat), 3)).astype(int)}
+                "fix": s.get("fix_type", np.full(len(lat), 3)).astype(int),
+                "sats": s.get("satellites_used", np.full(len(lat), 255)).astype(int),
+                "eph": s.get("eph", np.full(len(lat), np.nan)).astype(float),
+                "epv": s.get("epv", np.full(len(lat), np.nan)).astype(float),
+                "s_var": s.get("s_variance_m_s", np.full(len(lat), np.nan)).astype(float)}
     return None
 
 
@@ -182,7 +186,7 @@ def _hold(ts: np.ndarray, t: float) -> int | None:
     return i if i >= 0 else None
 
 
-def replay_ticks(fl: ULogFlight, mapping: str, dt: float = 0.2):
+def replay_ticks(fl: ULogFlight, mapping: str, dt: float = 0.2, *, include_gps_raw: bool = False):
     """Yield ``(t, [MessageEnvelope, ...])`` every ``dt`` seconds of log time."""
     if mapping not in MAPPINGS:
         raise ValueError(f"unknown mapping {mapping!r}; choose from {MAPPINGS}")
@@ -255,5 +259,19 @@ def replay_ticks(fl: ULogFlight, mapping: str, dt: float = 0.2):
                     "roll": float(att["roll"][ia2]), "pitch": float(att["pitch"][ia2]),
                     "yaw": float(att["yaw"][ia2]), "rollspeed": 0.0, "pitchspeed": 0.0,
                     "yawspeed": 0.0}, seq))
+        # ---- optional GPS_RAW_INT receiver integrity channel (matches live Pixhawk MAVLink) ----
+        if include_gps_raw and gnss is not None:
+            ig_raw = _new_idx(gnss["t"], t - dt, t)
+            if ig_raw is not None:
+                eph_m = float(gnss["eph"][ig_raw])
+                epv_m = float(gnss["epv"][ig_raw])
+                svar = float(gnss["s_var"][ig_raw])
+                msgs.append(_env(t, "GPS_RAW_INT", {
+                    "fix_type": int(gnss["fix"][ig_raw]),
+                    "satellites_visible": int(gnss["sats"][ig_raw]),
+                    "eph": int(eph_m * 100) if math.isfinite(eph_m) and eph_m > 0 else 65535,
+                    "epv": int(epv_m * 100) if math.isfinite(epv_m) and epv_m > 0 else 65535,
+                    "vel_acc": int(svar * 1000) if math.isfinite(svar) and svar > 0 else 0,
+                }, seq))
         yield t, msgs
         t += dt
